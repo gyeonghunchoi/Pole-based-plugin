@@ -1,0 +1,52 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Validate the VST3 like a host would
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $p = Start-Process -Wait -PassThru -NoNewWindow pluginval/pluginval.exe -ArgumentList '--strictness-level', '8', '--validate', "$PWD/build/CEFilter_artefacts/Release/VST3/CEFilter.vst3"
+          exit $p.ExitCode
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item -Recurse build/CEFilter_artefacts/Release/VST3/CEFilter.vst3 package/
+          Copy-Item build/CEFilter_artefacts/Release/Standalone/CEFilter.exe package/
+          Copy-Item docs/INSTALL_KO.txt package/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CEFilter-Windows
+          path: package/
+          if-no-files-found: error

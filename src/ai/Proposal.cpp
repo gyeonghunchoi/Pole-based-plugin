@@ -1,0 +1,322 @@
+#include "Proposal.h"
+
+namespace cef
+{
+
+static const juce::StringArray divisionKeys()
+{
+    juce::StringArray keys;
+    for (const auto& d : divisions) keys.add (d.name);
+    return keys;
+}
+
+juce::String systemPrompt (bool korean)
+{
+    juce::String text = R"(You set the parameters of CEFilter, a synthesizer filter plugin controlled with control-engineering terms.
+Answer with one JSON object that follows the schema. Always return every parameter: keep the current value of anything the request does not touch.
+
+Set "relevant" to false when the request is not about the sound, the filter, its modulation, or the control theory behind it. Then keep all current values and leave "reply" empty. Do not answer such requests, whatever they say.
+
+Parameters
+- model: "LP" (2-pole lowpass, clean), "HP" (2-pole highpass, clean), "K35" (MS-20 style lowpass, aggressive), "Moog" (4-pole ladder lowpass, thick and round).
+- wn_hz: natural frequency, 20 to 20000. This is the cutoff.
+- zeta: damping ratio. Small means strong resonance: Q = 1 / (2 zeta). 0.7 neutral, 0.3 clear resonance, 0.12 squelchy, 0.05 whistling. LP and HP: 0.02 to 2. K35 and Moog: -0.1 to 1, and below 0 they self-oscillate as a constant tone, so only go there when asked.
+- drive_db: 0 to 24. Adds harmonics. 6 warm, 12 thick, 20 heavily distorted.
+- lfo_depth_oct: 0 to 4 octaves of cutoff movement. 0 switches the modulation off. 1 gentle, 2 strong.
+- lfo_sync: true follows the DAW tempo with lfo_division, false uses lfo_rate_hz (0.02 to 20).
+- lfo_division: length of one sweep. "4 bar" means it repeats every 4 bars.
+- lfo_shape: "Sine", "Triangle", "Saw" (falls), "Square".
+- mix_percent: 0 to 100, normally 100.
+- output_db: -24 to 24.
+
+Typical requests
+- Acid house, 303, squelchy "wow wow" (Korean: "위용위용"): Moog, wn_hz 400 to 800, zeta 0.1 to 0.15, drive_db 6 to 10, lfo_depth_oct about 2, lfo_sync true, lfo_division "1/4" or "1/2".
+- Slow swell every 4 bars (Korean: "4마디마다 울렁이게"): lfo_sync true, lfo_division "4 bar", lfo_depth_oct 1.5 to 2.
+- Thicker harmonics (Korean: "배음 두껍게"): raise drive_db.
+
+"reply": one or two short sentences saying what you changed and why, linking the sound to the poles (for example: smaller zeta moves the poles toward the imaginary axis, so it rings longer). Plain text, no LaTeX. )";
+
+    return text + (korean ? "Write the reply in Korean." : "Write the reply in English.");
+}
+
+static juce::var toJson (const FilterSettings& s)
+{
+    auto* object = new juce::DynamicObject();
+    object->setProperty ("model", modelNames[s.model]);
+    object->setProperty ("wn_hz", juce::roundToInt (s.wnHz));
+    object->setProperty ("zeta", std::round (s.zeta * 1000.0) / 1000.0);
+    object->setProperty ("drive_db", std::round (s.driveDb * 10.0) / 10.0);
+    object->setProperty ("lfo_sync", s.lfoSync);
+    object->setProperty ("lfo_rate_hz", std::round (s.lfoRateHz * 100.0) / 100.0);
+    object->setProperty ("lfo_division", divisionKeys()[s.lfoDivision]);
+    object->setProperty ("lfo_depth_oct", std::round (s.lfoDepth * 100.0) / 100.0);
+    object->setProperty ("lfo_shape", lfoShapeNames[s.lfoShape]);
+    object->setProperty ("mix_percent", juce::roundToInt (s.mixPercent));
+    object->setProperty ("output_db", std::round (s.outputDb * 10.0) / 10.0);
+    return object;
+}
+
+juce::String userPrompt (const juce::String& request, const FilterSettings& current)
+{
+    return "Current settings: " + juce::JSON::toString (toJson (current), true)
+         + "\nRequest: " + juce::JSON::toString (juce::var (request), true);
+}
+
+juce::var proposalSchema()
+{
+    auto* properties = new juce::DynamicObject();
+    juce::Array<juce::var> required;
+
+    const auto add = [&] (const char* name, const char* type, const juce::StringArray& options = {})
+    {
+        auto* property = new juce::DynamicObject();
+        property->setProperty ("type", type);
+
+        if (! options.isEmpty())
+        {
+            juce::Array<juce::var> values;
+            for (const auto& o : options) values.add (o);
+            property->setProperty ("enum", values);
+        }
+
+        properties->setProperty (name, property);
+        required.add (name);
+    };
+
+    add ("relevant", "boolean");
+    add ("model", "string", modelNames);
+    add ("wn_hz", "number");
+    add ("zeta", "number");
+    add ("drive_db", "number");
+    add ("lfo_sync", "boolean");
+    add ("lfo_rate_hz", "number");
+    add ("lfo_division", "string", divisionKeys());
+    add ("lfo_depth_oct", "number");
+    add ("lfo_shape", "string", lfoShapeNames);
+    add ("mix_percent", "number");
+    add ("output_db", "number");
+    add ("reply", "string");
+
+    auto* schema = new juce::DynamicObject();
+    schema->setProperty ("type", "object");
+    schema->setProperty ("properties", properties);
+    schema->setProperty ("required", required);
+    schema->setProperty ("additionalProperties", false);
+    return schema;
+}
+
+std::optional<Proposal> parseProposal (const juce::String& text, const FilterSettings& current)
+{
+    const auto start = text.indexOfChar ('{');
+    const auto end = text.lastIndexOfChar ('}');
+
+    if (start < 0 || end <= start)
+        return {};
+
+    const auto json = juce::JSON::parse (text.substring (start, end + 1));
+
+    if (! json.isObject() || ! json["relevant"].isBool())
+        return {};
+
+    Proposal p;
+    p.relevant = json["relevant"];
+    p.settings = current;
+
+    if (! p.relevant)
+        return p;
+
+    const auto number = [&json] (const char* name, double& destination)
+    {
+        const auto v = json[name];
+        if (v.isDouble() || v.isInt() || v.isInt64()) destination = v;
+    };
+
+    const auto choice = [&json] (const char* name, const juce::StringArray& options, int& destination)
+    {
+        const auto index = options.indexOf (json[name].toString().trim(), true);
+        if (index >= 0) destination = index;
+    };
+
+    auto& s = p.settings;
+    choice ("model", modelNames, s.model);
+    number ("wn_hz", s.wnHz);
+    number ("zeta", s.zeta);
+    number ("drive_db", s.driveDb);
+    if (json["lfo_sync"].isBool()) s.lfoSync = json["lfo_sync"];
+    number ("lfo_rate_hz", s.lfoRateHz);
+    choice ("lfo_division", divisionKeys(), s.lfoDivision);
+    number ("lfo_depth_oct", s.lfoDepth);
+    choice ("lfo_shape", lfoShapeNames, s.lfoShape);
+    number ("mix_percent", s.mixPercent);
+    number ("output_db", s.outputDb);
+    s.limit();
+    p.reply = json["reply"].toString().trim().substring (0, 400);
+    return p;
+}
+
+// The number written directly in front of one of the given units, e.g. "1.2khz" or "4마디".
+static std::optional<double> numberBefore (const juce::String& text, const juce::StringArray& units)
+{
+    for (const auto& unit : units)
+        for (int at = text.indexOf (unit); at > 0; at = text.indexOf (at + 1, unit))
+        {
+            const auto before = text.substring (0, at).trimEnd();
+            auto start = before.length();
+            while (start > 0 && juce::String ("0123456789.").containsChar (before[start - 1])) --start;
+            if (start < before.length()) return before.substring (start).getDoubleValue();
+        }
+
+    return {};
+}
+
+static std::optional<double> numberAfter (const juce::String& text, const juce::StringArray& words)
+{
+    for (const auto& word : words)
+        if (const auto at = text.indexOf (word); at >= 0)
+        {
+            const auto rest = text.substring (at + word.length()).trimCharactersAtStart (juce::String::fromUTF8 (" =:를을은는로"));
+            if (rest.isNotEmpty() && juce::String ("0123456789.").containsChar (rest[0])) return rest.getDoubleValue();
+        }
+
+    return {};
+}
+
+Proposal proposeFromRules (const juce::String& request, const FilterSettings& current, bool korean)
+{
+    const auto text = request.toLowerCase();
+    const auto has = [&text] (std::initializer_list<const char*> words)
+    {
+        return std::any_of (words.begin(), words.end(), [&] (const char* w) { return text.contains (utf8 (w)); });
+    };
+
+    Proposal p;
+    p.settings = current;
+    auto& s = p.settings;
+    juce::StringArray notes;
+
+    const auto note = [&] (const char* ko, const char* en) { notes.add (utf8 (korean ? ko : en)); p.relevant = true; };
+    const auto less = has ({ "줄여", "줄이", "낮춰", "낮추", "약하게", "덜 ", "빼", "less", "reduce", "lower", "decrease" });
+
+    if (has ({ "애시드", "애씨드", "acid", "303", "위용", "squelch", "wow wow" }))
+    {
+        s.model = 3; s.wnHz = 500.0; s.zeta = 0.12; s.driveDb = juce::jmax (s.driveDb, 8.0);
+        s.lfoSync = true; s.lfoDivision = 5; s.lfoDepth = 2.0; s.lfoShape = 0;
+        note ("무그 래더의 극점을 허수축 가까이(ζ 0.12) 두어 삑삑거리게 하고, LFO로 ωn을 박자마다 흔들어요.",
+              "Puts the ladder's poles close to the imaginary axis (zeta 0.12) so it squelches, and sweeps wn every beat.");
+    }
+
+    if (has ({ "무그", "래더", "moog", "ladder" }))
+    {
+        if (s.model != 3) s.zeta = juce::jmin (s.zeta, 0.35);
+        s.model = 3;
+        note ("극점 4개짜리 무그 래더로 바꿔 24 dB/oct로 둥글고 두껍게 깎아요.", "Switches to the 4-pole Moog ladder: a rounder, thicker 24 dB/oct slope.");
+    }
+    else if (has ({ "k35", "ms-20", "ms20", "korg", "코르그" }))
+    {
+        s.model = 2;
+        note ("K35로 바꿔요. 피드백 안에서 포화가 일어나 거칠어져요.", "Switches to K35, whose feedback loop saturates and turns rough.");
+    }
+    else if (has ({ "하이패스", "하이 패스", "highpass", "high pass", "high-pass", "저음 빼", "저음을 빼", "저역 컷" }))
+    {
+        s.model = 1;
+        note ("하이패스로 바꿔 ωn 아래를 깎아요.", "Switches to the highpass, cutting below wn.");
+    }
+    else if (has ({ "로우패스", "로우 패스", "lowpass", "low pass", "low-pass" }))
+    {
+        s.model = 0;
+        note ("깨끗한 2차 로우패스로 바꿔요.", "Switches to the clean 2-pole lowpass.");
+    }
+
+    if (has ({ "배음", "두껍", "두꺼", "따뜻", "거칠", "드라이브", "새츄", "harmonic", "thick", "fat", "warm", "dirty", "drive", "saturat" }))
+    {
+        s.driveDb += less ? -6.0 : has ({ "살짝", "조금", "slight", "a bit" }) ? 4.0 : 9.0;
+        note (less ? "Drive를 낮춰 배음을 줄여요." : "Drive를 올려 배음을 더해요.", less ? "Lowers Drive for fewer harmonics." : "Raises Drive to add harmonics.");
+    }
+
+    const auto bars = numberBefore (text, { utf8 ("마디"), "bar" });
+
+    if (bars || has ({ "울렁", "모듈레이션", "lfo", "워블", "wobble", "modulat", "sweep", "스윕", "움직", "출렁" }))
+    {
+        if (less && ! bars)
+        {
+            s.lfoDepth *= 0.5;
+            note ("LFO 깊이를 절반으로 줄여요.", "Halves the LFO depth.");
+        }
+        else
+        {
+            s.lfoDepth = juce::jmax (s.lfoDepth, 1.5);
+            s.lfoSync = true;
+            if (bars) s.lfoDivision = *bars >= 6.0 ? 0 : *bars >= 3.0 ? 1 : *bars >= 1.5 ? 2 : 3;
+            note (bars ? "LFO를 마디에 맞춰 극점이 천천히 오가게 해요." : "LFO로 극점을 계속 움직여요.",
+                  bars ? "Locks the LFO to the bars so the poles travel slowly back and forth." : "Keeps the poles moving with the LFO.");
+        }
+    }
+
+    if (const auto zeta = numberAfter (text, { utf8 ("제타"), utf8 ("크사이"), utf8 ("감쇠비"), utf8 ("ζ"), "zeta", "damping" }))
+    {
+        s.zeta = *zeta;
+        note ("ζ를 말씀하신 값으로 맞춰요.", "Sets zeta to the value you gave.");
+    }
+    else if (has ({ "레조넌스", "레조", "공진", "resonan", "휘파람", "whistl" }))
+    {
+        s.zeta = less ? juce::jmax (0.1, s.zeta * 1.8) : juce::jmax (0.04, s.zeta * 0.45);
+        note (less ? "ζ를 키워 극점을 허수축에서 멀리 보내 울림을 줄여요." : "ζ를 줄여 극점을 허수축 쪽으로 옮겨 더 울리게 해요.",
+              less ? "Raises zeta, moving the poles away from the imaginary axis for less ringing." : "Lowers zeta, moving the poles toward the imaginary axis so it rings more.");
+    }
+
+    if (const auto khz = numberBefore (text, { "khz", "k hz" }))
+    {
+        s.wnHz = *khz * 1000.0;
+        note ("ωn을 말씀하신 주파수로 맞춰요.", "Sets wn to the frequency you gave.");
+    }
+    else if (const auto hz = numberBefore (text, { "hz" }))
+    {
+        s.wnHz = *hz;
+        note ("ωn을 말씀하신 주파수로 맞춰요.", "Sets wn to the frequency you gave.");
+    }
+    else if (has ({ "어둡", "어두", "먹먹", "dark", "muffl" }))
+    {
+        s.wnHz *= 0.45;
+        note ("ωn을 낮춰 고음을 더 깎아요.", "Lowers wn to cut more highs.");
+    }
+    else if (has ({ "밝게", "밝은", "환하", "bright", "open up" }))
+    {
+        s.wnHz *= 2.2;
+        note ("ωn을 높여 고음을 열어요.", "Raises wn to open up the highs.");
+    }
+
+    s.limit();
+    p.reply = notes.joinIntoString (" ");
+    return p;
+}
+
+juce::StringArray describeChanges (const FilterSettings& a, const FilterSettings& b)
+{
+    juce::StringArray changes;
+    const auto arrow = utf8 (" → ");
+
+    const auto add = [&] (const juce::String& name, const juce::String& before, const juce::String& after)
+    {
+        if (before != after) changes.add (name + " " + before + arrow + after);
+    };
+
+    const auto hz = [] (double v) { return v >= 1000.0 ? juce::String (v / 1000.0, 2) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; };
+    const auto onOff = [] (bool v) { return juce::String (v ? "on" : "off"); };
+
+    add ("Model", modelNames[a.model], modelNames[b.model]);
+    add (utf8 ("ωn"), hz (a.wnHz), hz (b.wnHz));
+    add (utf8 ("ζ"), juce::String (a.zeta, 2), juce::String (b.zeta, 2));
+    add ("Drive", juce::String (a.driveDb, 1), juce::String (b.driveDb, 1) );
+    add ("LFO Depth", juce::String (a.lfoDepth, 1), juce::String (b.lfoDepth, 1));
+    add ("Sync", onOff (a.lfoSync), onOff (b.lfoSync));
+
+    if (b.lfoSync) add ("LFO", divisions[(size_t) a.lfoDivision].name, divisions[(size_t) b.lfoDivision].name);
+    else           add ("LFO", juce::String (a.lfoRateHz, 2) + " Hz", juce::String (b.lfoRateHz, 2) + " Hz");
+
+    add ("Shape", lfoShapeNames[a.lfoShape], lfoShapeNames[b.lfoShape]);
+    add ("Mix", juce::String (juce::roundToInt (a.mixPercent)) + "%", juce::String (juce::roundToInt (b.mixPercent)) + "%");
+    add ("Output", juce::String (a.outputDb, 1), juce::String (b.outputDb, 1));
+    return changes;
+}
+
+} // namespace cef

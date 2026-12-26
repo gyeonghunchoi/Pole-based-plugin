@@ -1,0 +1,76 @@
+#pragma once
+
+#include "../PluginProcessor.h"
+#include "AiPanel.h"
+#include "OscillatorPanel.h"
+#include "Plots.h"
+#include "PolePlane.h"
+
+namespace cef
+{
+
+// Everything is laid out at a fixed size and scaled as one piece to whatever the window is.
+class MainView final : public juce::Component, private juce::Timer
+{
+public:
+    explicit MainView (CEFilterProcessor&);
+    ~MainView() override;
+
+    static constexpr int width = 1000, pluginHeight = 712, oscillatorHeight = 100;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    void timerCallback() override;
+    void refreshTexts();
+    void setLab (bool);
+    void selectModel (int);
+    void attachRate();
+    void updateDesign();
+    void paintEquation (juce::Graphics&, juce::Rectangle<int>) const;
+    void beginDrag();
+    void drag (double wnHz, double zeta);
+    void endDrag();
+
+    CEFilterProcessor& processor;
+    juce::AudioProcessorValueTreeState& state;
+    Language language;
+    bool lab = false;
+
+    Segments modeSwitch, languageSwitch, modelSwitch, shapeSwitch;
+    FrequencyPlot response { language, FrequencyPlot::Kind::magnitude }, phase { language, FrequencyPlot::Kind::phase };
+    StepPlot step { language };
+    PolePlane plane { language };
+    Knob wnKnob, zetaKnob, feedbackKnob, driveKnob, rateKnob, depthKnob, mixKnob, outputKnob;
+    juce::TextButton syncButton;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> syncAttachment;
+    AiPanel ai { state, language };
+    AiSettingsPanel aiSettings { language };
+    std::unique_ptr<OscillatorPanel> oscillator;
+
+    FilterDesign design;
+    double heldWcHz = 1000.0;    // stage cutoff kept still while the loop gain knob is turned
+    int attachedRateMode = -1, shownModel = -1;
+    juce::Rectangle<int> equationArea;
+};
+
+} // namespace cef
+
+class CEFilterEditor final : public juce::AudioProcessorEditor
+{
+public:
+    explicit CEFilterEditor (CEFilterProcessor&);
+    ~CEFilterEditor() override;
+
+    void paint (juce::Graphics& g) override    { g.fillAll (cef::colour::background); }
+    void resized() override;
+    void parentHierarchyChanged() override;
+
+private:
+    cef::Theme theme;
+    cef::MainView view;
+    juce::TooltipWindow tooltips { this, 500 };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CEFilterEditor)
+};

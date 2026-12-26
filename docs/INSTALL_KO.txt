@@ -1,0 +1,21 @@
+﻿CEFilter 설치 방법 (Windows)
+
+1. DAW 없이 바로 써 보기
+   CEFilter.exe 를 두 번 클릭하세요.
+   "Windows의 PC 보호" 창이 뜨면 [추가 정보] > [실행]을 누르세요.
+   (아직 코드 서명이 없는 프로그램이라 뜨는 창이에요.)
+   아래쪽 [계속 소리 내기]를 켜거나 건반을 누르면 소리가 나요.
+   소리가 안 나면 왼쪽 위 [Options] > [Audio/MIDI Settings]에서 스피커를 고르세요.
+
+2. Ableton Live 에서 쓰기
+   CEFilter.vst3 폴더를 통째로 아래 위치에 복사하세요. (관리자 권한을 물으면 허용)
+       C:\Program Files\Common Files\VST3
+   Live 를 켜고 Options > Preferences (설정) > Plug-Ins 에서
+   "Use VST3 Plug-In System Folders" 를 켠 뒤 [Rescan] 을 누르세요.
+   브라우저의 Plug-Ins > VST3 > CEFilter 를 신디사이저 트랙에 끌어다 놓으면 돼요.
+
+3. AI 프롬프트
+   아무것도 설치하지 않아도 "무그", "배음", "4마디" 같은 단어는 알아들어요.
+   ollama.com 에서 Ollama 를 설치하고 모델을 하나 받아 두면 자유롭게 말할 수 있어요.
+       ollama pull qwen3:4b
+   API 키가 있으면 [AI 설정]에 넣으세요. 키는 Windows 자격 증명 관리자에만 저장돼요.
