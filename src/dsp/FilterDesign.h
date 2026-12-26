@@ -216,4 +216,19 @@ inline PolePlacement placementFromPole (Complex poleHz, Model model, double curr
              std::clamp (-poleHz.real() / radius, lowestZeta (model), highestZeta (model)) };
 }
 
+// Moves a pole pair from a to b (amount 0..1). In polar form, s = wn * e^(j*(pi - theta)) with zeta = cos(theta):
+// the distance moves logarithmically and the angle linearly, so the poles glide along an arc. For real poles
+// (zeta > 1) theta continues as the hyperbolic angle. zeta never leaves the interval between its two ends,
+// so if both ends are stable, everything in between is too.
+inline PolePlacement morph (PolePlacement a, PolePlacement b, double amount)
+{
+    const auto toAngle = [] (double zeta)  { return zeta <= 1.0 ? std::acos (std::max (-1.0, zeta)) : -std::acosh (zeta); };
+    const auto toZeta  = [] (double angle) { return angle >= 0.0 ? std::cos (angle) : std::cosh (angle); };
+
+    if (amount <= 0.0) return a;
+    if (amount >= 1.0) return b;
+    const auto angleA = toAngle (a.zeta), angleB = toAngle (b.zeta);
+    return { a.wnHz * std::pow (b.wnHz / a.wnHz, amount), toZeta (angleA + amount * (angleB - angleA)) };
+}
+
 } // namespace cef

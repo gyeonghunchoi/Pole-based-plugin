@@ -1,5 +1,6 @@
 // Checks the audio engine against the theory it claims to follow. No JUCE needed.
 #include "dsp/FilterEngine.h"
+#include "dsp/Observer.h"
 #include "dsp/TestOscillator.h"
 
 #include <cstdio>
@@ -244,8 +245,98 @@ static void oscillator()
     check (tail < 1.0e-4, "oscillator goes quiet after note off", tail, 1.0e-4);
 }
 
+static void morphing()
+{
+    std::mt19937 rng (3);
+    std::uniform_real_distribution<double> uniform (0.0, 1.0);
+    auto inside = true;
+
+    for (int i = 0; i < 20000; ++i)
+    {
+        const PolePlacement a { 20.0 * std::pow (1000.0, uniform (rng)), -0.1 + 2.1 * uniform (rng) };
+        const PolePlacement b { 20.0 * std::pow (1000.0, uniform (rng)), -0.1 + 2.1 * uniform (rng) };
+        const auto m = morph (a, b, uniform (rng));
+        inside = inside && m.zeta >= std::min (a.zeta, b.zeta) - 1.0e-9 && m.zeta <= std::max (a.zeta, b.zeta) + 1.0e-9
+                        && m.wnHz >= std::min (a.wnHz, b.wnHz) * 0.999999 && m.wnHz <= std::max (a.wnHz, b.wnHz) * 1.000001;
+    }
+
+    check (inside, "morphing never leaves the range between A and B, so it stays stable");
+}
+
+static void residual()
+{
+    constexpr auto fs = 48000.0;
+    constexpr auto length = 48000;
+
+    // A struck resonance at 1 kHz with zeta 0.02: a click every 0.25 s, ringing in between.
+    std::vector<double> input (length);
+    FilterCore resonator;
+    const auto c = Coefficients::from (FilterDesign::make (Model::lowpass, 1000.0, 0.02), fs);
+    for (int n = 0; n < length; ++n) input[(size_t) n] = resonator.process (Model::lowpass, c, n % 12000 == 6000 ? 1.0 : 0.0);
+
+    const auto run = [&] (double split, double tracking, Observer& observer)
+    {
+        observer.prepare (fs);
+        auto x = input;
+        double* channels[] { x.data() };
+        observer.process (channels, 1, length, split, tracking);
+        return x;
+    };
+
+    Observer o;
+    const auto same = run (0.0, 1.0, o);
+    check (same == input, "split 0 leaves the input untouched");
+
+    const auto r = run (1.0, 1.0, o);
+    const auto p = run (-1.0, 1.0, o);
+    auto worst = 0.0;
+    for (size_t n = 24000; n < length; ++n) worst = std::max (worst, std::abs (r[n] + p[n] - input[n]));
+    check (worst < 1.0e-4, "predicted part + residual = input", worst, 1.0e-4);
+
+    // Look at the ringing after the third click, once the model has seen it.
+    const auto energy = [] (const std::vector<double>& x, size_t from, size_t to) { auto e = 0.0; for (auto n = from; n < to; ++n) e += x[n] * x[n]; return e; };
+    const auto ringing = 10.0 * std::log10 (energy (r, 31500, 34000) / energy (input, 31500, 34000));
+    check (ringing < -30.0, "ringing is predicted, so little of it is left in the residual, dB", ringing, -30.0);
+    const auto slow = run (1.0, 0.2, o);
+    const auto slowRinging = 10.0 * std::log10 (energy (slow, 31500, 34000) / energy (input, 31500, 34000));
+    check (slowRinging > ringing + 6.0, "a slower observer leaves more ringing in the residual, dB", slowRinging, ringing);
+
+    // Identification: noise through a known pole pair must give that pole pair back.
+    std::mt19937 rng (5);
+    std::normal_distribution<double> noise (0.0, 0.1);
+    FilterCore known;
+    const auto k = Coefficients::from (FilterDesign::make (Model::lowpass, 2000.0, 0.03), fs);
+    std::vector<double> x (length);
+    for (auto& v : x) v = known.process (Model::lowpass, k, noise (rng));
+    Observer identifier;
+    identifier.prepare (fs);
+    double* channels[] { x.data() };
+    identifier.process (channels, 1, length, 1.0, 1.0);
+    auto nearest = 1.0e9;
+    for (const auto& s : modelPoles (identifier.getModel(), identifier.getOrder(), fs))
+        nearest = std::min (nearest, std::abs (s - 2000.0 * Complex (-0.03, 1.0)));
+    check (nearest < 80.0, "identified pole is where the real one is, Hz off", nearest, 80.0);
+
+    // Abuse: loud steps, silence and noise with the knobs jumping.
+    Observer wild;
+    wild.prepare (fs);
+    auto peak = 0.0;
+    for (int block = 0; block < 1000; ++block)
+    {
+        std::vector<double> b (64);
+        const auto kind = rng() % 4;
+        for (size_t n = 0; n < b.size(); ++n) b[n] = kind == 0 ? 0.0 : kind == 1 ? 1.0 : kind == 2 ? noise (rng) * 10.0 : std::sin (0.1 * (double) n);
+        double* data[] { b.data() };
+        wild.process (data, 1, 64, (double) (rng() % 3) - 1.0, (double) (rng() % 100) / 100.0);
+        for (auto v : b) peak = std::isfinite (v) ? std::max (peak, std::abs (v)) : 1.0e9;
+    }
+    check (peak < 24.0, "observer stays bounded under abuse", peak, 24.0);
+}
+
 int main()
 {
+    morphing();
+    residual();
     polesMatchTheory();
     responseMatchesTheory();
     staysBounded();

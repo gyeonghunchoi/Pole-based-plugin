@@ -35,6 +35,23 @@ void PolePlane::setDesign (const FilterDesign& d, const FilterDesign& l, bool m)
     repaint();
 }
 
+void PolePlane::setTarget (const FilterDesign& b, bool visible)
+{
+    if (visible == targetVisible && b.model == target.model && std::abs (b.wnHz - target.wnHz) < 1.0e-3 * b.wnHz && std::abs (b.zeta - target.zeta) < 1.0e-4)
+        return;
+
+    target = b;
+    targetVisible = visible;
+    repaint();
+}
+
+void PolePlane::setInputPoles (std::vector<Complex> poles)
+{
+    if (poles.empty() && inputPoles.empty()) return;
+    inputPoles = std::move (poles);
+    repaint();
+}
+
 void PolePlane::resized()    { scaleButton.setBounds (getWidth() - 92, 8, 84, 22); }
 
 juce::Point<float> PolePlane::origin() const    { return { (float) getWidth() * 0.66f, (float) getHeight() * 0.5f + 6.0f }; }
@@ -63,9 +80,9 @@ Complex PolePlane::fromScreen (juce::Point<float> p) const
     return Complex (offset.x, -offset.y) / r * magnitude;
 }
 
-int PolePlane::poleAt (juce::Point<float> p) const
+int PolePlane::poleAt (juce::Point<float> p, const FilterDesign& d) const
 {
-    const auto poles = design.poles();
+    const auto poles = d.poles();
     const auto first = toScreen (poles[0]).getDistanceFrom (p), second = toScreen (poles[1]).getDistanceFrom (p);
     const auto nearest = first <= second ? 0 : 1;
     return juce::jmin (first, second) < 22.0f ? nearest : -1;
@@ -202,6 +219,61 @@ void PolePlane::paintLocus (juce::Graphics& g) const
     }
 }
 
+void PolePlane::paintPoles (juce::Graphics& g, const FilterDesign& d, juce::Colour c, bool active) const
+{
+    const auto poles = d.poles();
+
+    for (int i = d.numPoles(); --i >= 0;)
+    {
+        const auto p = toScreen (poles[(size_t) i]);
+        const auto dominant = i < 2;
+        const auto size = dominant ? 7.0f : 5.0f;
+
+        if (dominant)
+        {
+            g.setColour (c.withAlpha (active ? 0.22f : 0.12f));
+            g.fillEllipse (juce::Rectangle<float> (30.0f, 30.0f).withCentre (p));
+        }
+
+        g.setColour (dominant ? c : colour::muted);
+        g.drawLine (p.x - size, p.y - size, p.x + size, p.y + size, dominant ? 2.8f : 2.0f);
+        g.drawLine (p.x - size, p.y + size, p.x + size, p.y - size, dominant ? 2.8f : 2.0f);
+    }
+}
+
+// Point B of the morph and the arc the dominant poles take to get there.
+void PolePlane::paintTarget (juce::Graphics& g) const
+{
+    for (size_t index = 0; index < 2; ++index)
+    {
+        juce::Path p;
+
+        for (int i = 0; i <= 60; ++i)
+        {
+            const auto m = morph ({ design.wnHz, design.zeta }, { target.wnHz, target.zeta }, i / 60.0);
+            const auto at = toScreen (FilterDesign::make (design.model, m.wnHz, m.zeta).poles()[index]);
+            if (i == 0) p.startNewSubPath (at); else p.lineTo (at);
+        }
+
+        g.setColour (colour::second.withAlpha (0.6f));
+        g.strokePath (p, juce::PathStrokeType (1.6f));
+    }
+
+    const auto poles = target.poles();
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto p = toScreen (poles[i]);
+        g.setColour (colour::second.withAlpha (draggingTarget ? 0.25f : 0.13f));
+        g.fillEllipse (juce::Rectangle<float> (30.0f, 30.0f).withCentre (p));
+        g.setColour (colour::second);
+        g.drawLine (p.x - 7.0f, p.y - 7.0f, p.x + 7.0f, p.y + 7.0f, 2.8f);
+        g.drawLine (p.x - 7.0f, p.y + 7.0f, p.x + 7.0f, p.y - 7.0f, 2.8f);
+        g.setFont (font (11.0f, true));
+        g.drawText ("B", juce::Rectangle<float> (14.0f, 14.0f).withCentre (p + juce::Point<float> (-17.0f, 0.0f)), juce::Justification::centred);
+    }
+}
+
 void PolePlane::paint (juce::Graphics& g)
 {
     const auto area = getLocalBounds().toFloat();
@@ -221,32 +293,23 @@ void PolePlane::paint (juce::Graphics& g)
         g.drawEllipse (juce::Rectangle<float> (9.0f + 6.0f * (float) i, 9.0f + 6.0f * (float) i).withCentre (origin()), 1.6f);
     }
 
+    // What the observer sees in the incoming sound.
+    g.setColour (colour::ink.withAlpha (0.28f));
+    for (const auto& s : inputPoles)
+        if (std::abs (s.imag()) > 20.0 && std::abs (s.imag()) < 10000.0 && -s.real() < 0.5 * std::abs (s))
+            g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre (toScreen (s)));
+
+    if (targetVisible)
+        paintTarget (g);
+
     if (moving)
         for (int i = 0; i < live.numPoles(); ++i)
         {
-            g.setColour (colour::accent.withAlpha (0.4f));
+            g.setColour (colour::second.withAlpha (0.7f));
             g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (toScreen (live.poles()[(size_t) i])));
         }
 
-    const auto poles = design.poles();
-
-    for (int i = design.numPoles(); --i >= 0;)
-    {
-        const auto p = toScreen (poles[(size_t) i]);
-        const auto dominant = i < 2;
-        const auto size = dominant ? 7.0f : 5.0f;
-
-        if (dominant)
-        {
-            g.setColour (colour::accent.withAlpha (hovering || dragged >= 0 ? 0.22f : 0.12f));
-            g.fillEllipse (juce::Rectangle<float> (30.0f, 30.0f).withCentre (p));
-        }
-
-        g.setColour (dominant ? colour::accent : colour::muted);
-        g.drawLine (p.x - size, p.y - size, p.x + size, p.y + size, dominant ? 2.8f : 2.0f);
-        g.drawLine (p.x - size, p.y + size, p.x + size, p.y - size, dominant ? 2.8f : 2.0f);
-    }
-
+    paintPoles (g, design, colour::accent, hovering || (dragged >= 0 && ! draggingTarget));
     g.restoreState();
 
     g.setColour (colour::muted);
@@ -256,6 +319,12 @@ void PolePlane::paint (juce::Graphics& g)
     g.setFont (font (11.0f, true));
     const auto corner = getLocalBounds().reduced (10, 8).removeFromBottom (canSelfOscillate (design.model) ? 32 : 16).removeFromRight (170);
     auto rows = corner;
+
+    if (! inputPoles.empty())
+    {
+        g.setColour (colour::muted);
+        g.drawText (language ("작은 점 : 입력 소리의 극점", "Dots : poles of the input"), getLocalBounds().reduced (10, 8).removeFromBottom (16), juce::Justification::left);
+    }
 
     if (canSelfOscillate (design.model))
     {
@@ -271,17 +340,26 @@ void PolePlane::paint (juce::Graphics& g)
 
 void PolePlane::mouseMove (const juce::MouseEvent& e)
 {
-    const auto over = poleAt (e.position) >= 0;
+    const auto over = poleAt (e.position, design) >= 0;
+    const auto overTarget = targetVisible && poleAt (e.position, target) >= 0;
     if (over != hovering) { hovering = over; repaint(); }
-    setMouseCursor (over ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
+    setMouseCursor (over || overTarget ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
 }
 
 void PolePlane::mouseDown (const juce::MouseEvent& e)
 {
-    dragged = poleAt (e.position);
+    dragged = poleAt (e.position, design);
+    draggingTarget = false;
+
+    if (dragged < 0 && targetVisible)
+    {
+        dragged = poleAt (e.position, target);
+        draggingTarget = dragged >= 0;
+    }
+
     if (dragged < 0) return;
-    grabOffset = toScreen (design.poles()[(size_t) dragged]) - e.position;
-    onDragStart();
+    grabOffset = toScreen ((draggingTarget ? target : design).poles()[(size_t) dragged]) - e.position;
+    if (draggingTarget) onDragTargetStart(); else onDragStart();
 }
 
 void PolePlane::mouseDrag (const juce::MouseEvent& e)
@@ -290,18 +368,19 @@ void PolePlane::mouseDrag (const juce::MouseEvent& e)
     const auto p = e.position + grabOffset;
     const auto s = fromScreen (p);
     const auto onAxis = std::abs (p.y - origin().y) < 7.0f && s.real() < 0.0;
-    const auto placement = placementFromPole (s, design.model, design.wnHz, onAxis);
+    const auto placement = placementFromPole (s, design.model, (draggingTarget ? target : design).wnHz, onAxis);
     touchingBarrier = -s.real() / std::abs (s) < lowestZeta (design.model) - 1.0e-6;
-    onDrag (placement.wnHz, placement.zeta);
+    if (draggingTarget) onDragTarget (placement.wnHz, placement.zeta); else onDrag (placement.wnHz, placement.zeta);
     repaint();
 }
 
 void PolePlane::mouseUp (const juce::MouseEvent&)
 {
     if (dragged < 0) return;
+    const auto wasTarget = draggingTarget;
     dragged = -1;
-    touchingBarrier = false;
-    onDragEnd();
+    draggingTarget = touchingBarrier = false;
+    if (wasTarget) onDragTargetEnd(); else onDragEnd();
     repaint();
 }
 

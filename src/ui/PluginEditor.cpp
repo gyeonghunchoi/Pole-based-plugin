@@ -32,12 +32,17 @@ MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
     depthKnob.attach (state, id::lfoDepth);
     mixKnob.attach (state, id::mix);
     outputKnob.attach (state, id::output);
+    morphKnob.attach (state, id::morph);
+    splitKnob.attach (state, id::split);
+    trackingKnob.attach (state, id::tracking);
+    storeButton.onClick = [this] { storeB(); };
+    swapButton.onClick = [this] { swapAB(); };
 
     // K is not a parameter of its own: it is another way to write zeta. Turning it holds the stage cutoff
     // wc still, so the poles run along the root locus.
     auto& k = feedbackKnob.slider;
-    k.onDragStart = [this] { heldWcHz = design.wcHz(); beginDrag(); };
-    k.onDragEnd = [this] { endDrag(); };
+    k.onDragStart = [this] { heldWcHz = design.wcHz(); gesture (true, id::wn, id::zeta); };
+    k.onDragEnd = [this] { gesture (false, id::wn, id::zeta); };
     k.onValueChange = [this]
     {
         if (! feedbackKnob.slider.isMouseButtonDown()) heldWcHz = design.wcHz();
@@ -48,19 +53,22 @@ MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
     syncButton.setClickingTogglesState (true);
     syncAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (state, id::lfoSync, syncButton);
 
-    const auto dragStart = [this] { beginDrag(); };
-    const auto dragEnd = [this] { endDrag(); };
+    const auto dragStart = [this] { gesture (true, id::wn, id::zeta); };
+    const auto dragEnd = [this] { gesture (false, id::wn, id::zeta); };
     const auto dragTo = [this] (double wn, double zeta) { drag (wn, zeta); };
     response.onDragStart = plane.onDragStart = dragStart;
     response.onDragEnd = plane.onDragEnd = dragEnd;
     response.onDrag = plane.onDrag = dragTo;
+    plane.onDragTargetStart = [this] { gesture (true, id::morphWn, id::morphZeta); };
+    plane.onDragTargetEnd = [this] { gesture (false, id::morphWn, id::morphZeta); };
+    plane.onDragTarget = [this] (double wn, double zeta) { place (id::morphWn, id::morphZeta, wn, zeta); };
 
     ai.onOpenSettings = [this] { aiSettings.refresh(); aiSettings.setVisible (true); aiSettings.toFront (true); };
     aiSettings.onClose = [this] { aiSettings.setVisible (false); };
 
     for (auto* c : std::initializer_list<juce::Component*> { &modeSwitch, &languageSwitch, &modelSwitch, &shapeSwitch, &response, &phase, &step, &plane,
                                                              &wnKnob, &zetaKnob, &feedbackKnob, &driveKnob, &rateKnob, &depthKnob, &mixKnob, &outputKnob,
-                                                             &syncButton, &ai })
+                                                             &morphKnob, &splitKnob, &trackingKnob, &storeButton, &swapButton, &syncButton, &ai })
         addAndMakeVisible (c);
 
     if (processor.isStandalone)
@@ -79,25 +87,38 @@ MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
 
 MainView::~MainView()    { stopTimer(); }
 
-void MainView::beginDrag()
+void MainView::gesture (bool begin, const char* wnID, const char* zetaID)
 {
-    state.getParameter (id::wn)->beginChangeGesture();
-    state.getParameter (id::zeta)->beginChangeGesture();
+    for (auto* parameterID : { wnID, zetaID })
+        if (begin) state.getParameter (parameterID)->beginChangeGesture();
+        else       state.getParameter (parameterID)->endChangeGesture();
 }
 
-void MainView::drag (double wnHz, double zeta)
+void MainView::place (const char* wnID, const char* zetaID, double wnHz, double zeta)
 {
-    auto* wn = state.getParameter (id::wn);
-    auto* z = state.getParameter (id::zeta);
+    auto* wn = state.getParameter (wnID);
+    auto* z = state.getParameter (zetaID);
     wn->setValueNotifyingHost (wn->convertTo0to1 ((float) wnHz));
     z->setValueNotifyingHost (z->convertTo0to1 ((float) zeta));
     updateDesign();
 }
 
-void MainView::endDrag()
+void MainView::storeB()
 {
-    state.getParameter (id::wn)->endChangeGesture();
-    state.getParameter (id::zeta)->endChangeGesture();
+    auto s = FilterSettings::read (state);
+    s.morphWnHz = s.wnHz;
+    s.morphZeta = s.zeta;
+    s.write (state);
+    updateDesign();
+}
+
+void MainView::swapAB()
+{
+    auto s = FilterSettings::read (state);
+    std::swap (s.wnHz, s.morphWnHz);
+    std::swap (s.zeta, s.morphZeta);
+    s.write (state);
+    updateDesign();
 }
 
 void MainView::selectModel (int index)
@@ -131,8 +152,12 @@ void MainView::updateDesign()
     const auto s = FilterSettings::read (state);
     const auto model = (Model) s.model;
     design = FilterDesign::make (model, s.wnHz, s.zeta);
-    const auto moving = s.lfoDepth > 0.001;
-    const auto live = moving ? FilterDesign::make (model, processor.liveWnHz.load(), s.zeta) : design;
+
+    // With the LFO on, the audio thread knows best where wn is. Morph alone can be worked out here.
+    const auto lfoOn = s.lfoDepth > 0.001;
+    const auto moving = lfoOn || s.morphPercent > 0.01;
+    const auto morphed = s.morphed();
+    const auto live = FilterDesign::make (model, lfoOn ? processor.liveWnHz.load() : morphed.wnHz, morphed.zeta);
 
     if (shownModel != s.model)
     {
@@ -158,6 +183,7 @@ void MainView::updateDesign()
         phase.setDesign (design, live, moving);
         step.setDesign (design);
         plane.setDesign (design, live, moving);
+        plane.setTarget (FilterDesign::make (model, s.morphWnHz, s.morphZeta), true);
     }
 
     repaint (equationArea);
@@ -167,6 +193,9 @@ void MainView::timerCallback()
 {
     attachRate();
     updateDesign();
+
+    if (lab && ++tick % 3 == 0)    // ten times a second is plenty for something that jitters by nature
+        plane.setInputPoles (processor.inputPoles());
 }
 
 void MainView::refreshTexts()
@@ -192,6 +221,16 @@ void MainView::refreshTexts()
     depthKnob.setText ("Depth", language ("LFO 깊이", "LFO amount"), language ("ωn이 위아래로 움직이는 폭이에요. 1 oct는 두 배까지예요.", "How far wn moves up and down, in octaves."));
     mixKnob.setText ("Mix", language ("원음과 섞기", "Dry / wet"), language ("0 %는 원음, 100 %는 필터 소리만 나와요.", "0 % is the dry input, 100 % only the filter."));
     outputKnob.setText ("Output", language ("출력 크기", "Level"), language ("마지막 크기예요. 0 dBFS를 넘으면 귀를 지키려고 부드럽게 눌러요.", "Final level. Above 0 dBFS it is softly limited to protect your ears."));
+
+    morphKnob.setText ("Morph", {}, language ("0 %는 지금 노브 위치(A), 100 %는 저장한 B예요. 극점이 두 자리 사이를 호를 그리며 움직여요.",
+                                                "0 % is where the knobs are (A), 100 % is the stored point B. The poles glide along an arc in between."));
+    storeButton.setButtonText (language ("지금 위치를 B로", "Store as B"));
+    storeButton.setTooltip (language ("지금 ωn과 ζ를 B에 저장해요. 그다음 노브로 A를 옮기고 Morph를 돌려 보세요.", "Stores the current wn and zeta as B. Then move A with the knobs and turn Morph."));
+    swapButton.setButtonText (language ("A와 B 바꾸기", "Swap A and B"));
+    splitKnob.setText (language ("울림 / 어택", "Body / Attack"), {}, language ("관측기가 예측한 부분(울림, 왼쪽)과 예측하지 못한 잔차(어택·잡음, 오른쪽)의 비율이에요. 가운데는 원음 그대로예요.",
+                                                                          "Balance between what the observer predicts (body, left) and the residual it cannot (attack and noise, right). The centre is the untouched input."));
+    trackingKnob.setText (language ("추적 L", "Tracking L"), {}, language ("관측기 이득 L이에요. 높을수록 예측이 소리에 빨리 붙어서 잔차에 어택만 남고, 낮추면 울림도 섞여요.",
+                                                                        "Observer gain L. High follows the sound quickly and leaves only the attack in the residual, low lets the body leak in."));
 
     ai.refreshTexts();
     aiSettings.refresh();
@@ -264,6 +303,21 @@ void MainView::paint (juce::Graphics& g)
 
     drawCard (g, wnKnob.getBounds().getUnion (outputKnob.getBounds()).expanded (8, 8).toFloat());
 
+    const auto section = [&] (juce::Rectangle<int> area, const juce::String& title, const juce::String& hint)
+    {
+        drawCard (g, area.toFloat());
+        auto text = area.reduced (14, 10).removeFromLeft (150);
+        g.setColour (colour::ink);
+        g.setFont (font (14.0f, true));
+        g.drawText (title, text.removeFromTop (18), juce::Justification::left);
+        g.setColour (colour::muted);
+        g.setFont (font (11.0f));
+        g.drawFittedText (hint, text, juce::Justification::topLeft, 3, 0.9f);
+    };
+
+    section (morphArea, "Morph", language ("극점을 A(노브)에서 B(저장)로 옮겨요", "Moves the poles from A (knobs) to B (stored)"));
+    section (residualArea, "Residual", language ("관측기로 소리를 울림과 어택으로 나눠요", "An observer splits the sound into body and attack"));
+
     if (lab)
         paintEquation (g, equationArea);
 }
@@ -284,6 +338,20 @@ void MainView::resized()
 
     ai.setBounds (area.removeFromBottom (100));
     area.removeFromBottom (10);
+
+    auto extras = area.removeFromBottom (92);
+    area.removeFromBottom (10);
+    morphArea = extras.removeFromLeft (extras.getWidth() / 2 - 5);
+    residualArea = extras.withTrimmedLeft (10);
+    auto m = morphArea.reduced (10, 5).withTrimmedLeft (154);
+    morphKnob.setBounds (m.removeFromRight (90));
+    m = m.reduced (4, 2);
+    storeButton.setBounds (m.removeFromTop (28));
+    m.removeFromTop (6);
+    swapButton.setBounds (m.removeFromTop (28));
+    auto r = residualArea.reduced (10, 5).withTrimmedLeft (154);
+    trackingKnob.setBounds (r.removeFromRight (90));
+    splitKnob.setBounds (r.removeFromRight (110));
 
     auto knobs = area.removeFromBottom (134).reduced (8);
     area.removeFromBottom (10);

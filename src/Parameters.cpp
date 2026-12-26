@@ -63,6 +63,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (bool 
     addFloat (id::mix, "Mix", { 0.0f, 100.0f }, 100.0f, withUnit (0, " %"));
     addFloat (id::output, "Output", { -24.0f, 24.0f }, 0.0f, withUnit (1, " dB"));
 
+    addFloat (id::morph, "Morph", { 0.0f, 100.0f }, 0.0f, withUnit (0, " %"));
+    addFloat (id::morphWn, "Morph B Frequency", logRange (minFrequency, maxFrequency), 4000.0f,
+              Attributes().withStringFromValueFunction (formatHz).withValueFromStringFunction (parseHz));
+    addFloat (id::morphZeta, "Morph B Damping", centredRange (minZeta, maxZeta, 0.5), 0.3f, withUnit (3, ""));
+    addFloat (id::split, "Residual Split", { -100.0f, 100.0f }, 0.0f, withUnit (0, " %"));
+    addFloat (id::tracking, "Observer Tracking", { 0.0f, 100.0f }, 100.0f, withUnit (0, " %"));
+
     if (standalone)
     {
         layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id::source, 1 }, "Use Audio Input", false));
@@ -120,6 +127,18 @@ void FilterSettings::limit()
     lfoShape     = juce::jlimit (0, lfoShapeNames.size() - 1, lfoShape);
     mixPercent   = juce::jlimit (0.0, 100.0, finite (mixPercent, 100.0));
     outputDb     = juce::jlimit (-24.0, 24.0, finite (outputDb, 0.0));
+    morphPercent = juce::jlimit (0.0, 100.0, finite (morphPercent, 0.0));
+    morphWnHz    = juce::jlimit (minFrequency, maxFrequency, finite (morphWnHz, 4000.0));
+    morphZeta    = juce::jlimit (lowestZeta ((Model) model), highestZeta ((Model) model), finite (morphZeta, 0.3));
+    splitPercent = juce::jlimit (-100.0, 100.0, finite (splitPercent, 0.0));
+    trackingPercent = juce::jlimit (0.0, 100.0, finite (trackingPercent, 100.0));
+}
+
+PolePlacement FilterSettings::morphed() const
+{
+    const auto a = FilterDesign::make ((Model) model, wnHz, zeta);
+    const auto b = FilterDesign::make ((Model) model, morphWnHz, morphZeta);
+    return morph ({ a.wnHz, a.zeta }, { b.wnHz, b.zeta }, morphPercent * 0.01);
 }
 
 FilterSettings FilterSettings::read (const juce::AudioProcessorValueTreeState& state)
@@ -138,6 +157,11 @@ FilterSettings FilterSettings::read (const juce::AudioProcessorValueTreeState& s
     s.lfoShape = juce::roundToInt (value (id::lfoShape));
     s.mixPercent = value (id::mix);
     s.outputDb = value (id::output);
+    s.morphPercent = value (id::morph);
+    s.morphWnHz = value (id::morphWn);
+    s.morphZeta = value (id::morphZeta);
+    s.splitPercent = value (id::split);
+    s.trackingPercent = value (id::tracking);
     return s;
 }
 
@@ -154,6 +178,11 @@ void FilterSettings::write (juce::AudioProcessorValueTreeState& state) const
     setParameter (state, id::lfoShape, lfoShape);
     setParameter (state, id::mix, mixPercent);
     setParameter (state, id::output, outputDb);
+    setParameter (state, id::morph, morphPercent);
+    setParameter (state, id::morphWn, morphWnHz);
+    setParameter (state, id::morphZeta, morphZeta);
+    setParameter (state, id::split, splitPercent);
+    setParameter (state, id::tracking, trackingPercent);
 }
 
 } // namespace cef

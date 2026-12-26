@@ -16,7 +16,7 @@ public:
     explicit MainView (CEFilterProcessor&);
     ~MainView() override;
 
-    static constexpr int width = 1000, pluginHeight = 712, oscillatorHeight = 100;
+    static constexpr int width = 1000, pluginHeight = 814, oscillatorHeight = 100;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -29,9 +29,11 @@ private:
     void attachRate();
     void updateDesign();
     void paintEquation (juce::Graphics&, juce::Rectangle<int>) const;
-    void beginDrag();
-    void drag (double wnHz, double zeta);
-    void endDrag();
+    void gesture (bool begin, const char* wnID, const char* zetaID);
+    void place (const char* wnID, const char* zetaID, double wnHz, double zeta);
+    void drag (double wnHz, double zeta)    { place (id::wn, id::zeta, wnHz, zeta); }
+    void storeB();
+    void swapAB();
 
     CEFilterProcessor& processor;
     juce::AudioProcessorValueTreeState& state;
@@ -42,8 +44,8 @@ private:
     FrequencyPlot response { language, FrequencyPlot::Kind::magnitude }, phase { language, FrequencyPlot::Kind::phase };
     StepPlot step { language };
     PolePlane plane { language };
-    Knob wnKnob, zetaKnob, feedbackKnob, driveKnob, rateKnob, depthKnob, mixKnob, outputKnob;
-    juce::TextButton syncButton;
+    Knob wnKnob, zetaKnob, feedbackKnob, driveKnob, rateKnob, depthKnob, mixKnob, outputKnob, morphKnob, splitKnob, trackingKnob;
+    juce::TextButton syncButton, storeButton, swapButton;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> syncAttachment;
     AiPanel ai { state, language };
     AiSettingsPanel aiSettings { language };
@@ -51,8 +53,8 @@ private:
 
     FilterDesign design;
     double heldWcHz = 1000.0;    // stage cutoff kept still while the loop gain knob is turned
-    int attachedRateMode = -1, shownModel = -1;
-    juce::Rectangle<int> equationArea;
+    int attachedRateMode = -1, shownModel = -1, tick = 0;
+    juce::Rectangle<int> equationArea, morphArea, residualArea;
 };
 
 } // namespace cef

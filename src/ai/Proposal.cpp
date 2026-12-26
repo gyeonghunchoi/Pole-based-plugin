@@ -28,6 +28,7 @@ Parameters
 - lfo_shape: "Sine", "Triangle", "Saw" (falls), "Square".
 - mix_percent: 0 to 100, normally 100.
 - output_db: -24 to 24.
+- split_percent: -100 to 100, normally 0. An observer predicts the incoming sound. Positive keeps the unpredictable part (attack, noise, buzz), negative keeps the predictable part (smooth body).
 
 Typical requests
 - Acid house, 303, squelchy "wow wow" (Korean: "위용위용"): Moog, wn_hz 400 to 800, zeta 0.1 to 0.15, drive_db 6 to 10, lfo_depth_oct about 2, lfo_sync true, lfo_division "1/4" or "1/2".
@@ -53,6 +54,7 @@ static juce::var toJson (const FilterSettings& s)
     object->setProperty ("lfo_shape", lfoShapeNames[s.lfoShape]);
     object->setProperty ("mix_percent", juce::roundToInt (s.mixPercent));
     object->setProperty ("output_db", std::round (s.outputDb * 10.0) / 10.0);
+    object->setProperty ("split_percent", juce::roundToInt (s.splitPercent));
     return object;
 }
 
@@ -95,6 +97,7 @@ juce::var proposalSchema()
     add ("lfo_shape", "string", lfoShapeNames);
     add ("mix_percent", "number");
     add ("output_db", "number");
+    add ("split_percent", "number");
     add ("reply", "string");
 
     auto* schema = new juce::DynamicObject();
@@ -149,6 +152,7 @@ std::optional<Proposal> parseProposal (const juce::String& text, const FilterSet
     choice ("lfo_shape", lfoShapeNames, s.lfoShape);
     number ("mix_percent", s.mixPercent);
     number ("output_db", s.outputDb);
+    number ("split_percent", s.splitPercent);
     s.limit();
     p.reply = json["reply"].toString().trim().substring (0, 400);
     return p;
@@ -231,6 +235,13 @@ Proposal proposeFromRules (const juce::String& request, const FilterSettings& cu
     {
         s.driveDb += less ? -6.0 : has ({ "살짝", "조금", "slight", "a bit" }) ? 4.0 : 9.0;
         note (less ? "Drive를 낮춰 배음을 줄여요." : "Drive를 올려 배음을 더해요.", less ? "Lowers Drive for fewer harmonics." : "Raises Drive to add harmonics.");
+    }
+
+    if (has ({ "어택", "타격", "attack", "punch", "잔차", "residual" }))
+    {
+        s.splitPercent += less ? -40.0 : 40.0;
+        note (less ? "관측기가 예측한 부드러운 울림 쪽으로 옮겨 어택을 줄여요." : "관측기가 예측하지 못한 잔차(어택·잡음)를 더 남겨요.",
+              less ? "Leans toward the part the observer can predict, for a softer attack." : "Keeps more of the residual, the attack and noise the observer cannot predict.");
     }
 
     const auto bars = numberBefore (text, { utf8 ("마디"), "bar" });
@@ -316,6 +327,10 @@ juce::StringArray describeChanges (const FilterSettings& a, const FilterSettings
     add ("Shape", lfoShapeNames[a.lfoShape], lfoShapeNames[b.lfoShape]);
     add ("Mix", juce::String (juce::roundToInt (a.mixPercent)) + "%", juce::String (juce::roundToInt (b.mixPercent)) + "%");
     add ("Output", juce::String (a.outputDb, 1), juce::String (b.outputDb, 1));
+    add ("Morph", juce::String (juce::roundToInt (a.morphPercent)) + "%", juce::String (juce::roundToInt (b.morphPercent)) + "%");
+    add ("B", hz (a.morphWnHz) + utf8 (" ζ ") + juce::String (a.morphZeta, 2), hz (b.morphWnHz) + utf8 (" ζ ") + juce::String (b.morphZeta, 2));
+    add ("Split", juce::String (juce::roundToInt (a.splitPercent)), juce::String (juce::roundToInt (b.splitPercent)));
+    add ("Tracking", juce::String (juce::roundToInt (a.trackingPercent)), juce::String (juce::roundToInt (b.trackingPercent)));
     return changes;
 }
 

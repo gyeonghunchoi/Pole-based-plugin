@@ -126,8 +126,8 @@ void FrequencyPlot::paint (juce::Graphics& g)
 
     if (moving)
     {
-        g.setColour (colour::accent.withAlpha (0.35f));
-        g.strokePath (curve (live), juce::PathStrokeType (1.5f));
+        g.setColour (colour::second.withAlpha (0.8f));
+        g.strokePath (curve (live), juce::PathStrokeType (1.6f));
     }
 
     const auto main = curve (design);

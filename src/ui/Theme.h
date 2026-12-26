@@ -12,7 +12,8 @@ namespace colour
     const juce::Colour background { 0xfff6f6f3 }, card { 0xffffffff }, line { 0xffe3e3de }, grid { 0xffeeeeea },
                        ink { 0xff1d2026 }, muted { 0xff70747d }, faint { 0xffb4b7bd },
                        accent { 0xff2f5bea }, accentSoft { 0xffe8edfd },
-                       barrier { 0xffd93b42 }, oscillation { 0xffe09a25 };
+                       barrier { 0xffd93b42 }, oscillation { 0xffe09a25 },
+                       second { 0xff1f9d74 };
 }
 
 // Shared by every component of one editor window.

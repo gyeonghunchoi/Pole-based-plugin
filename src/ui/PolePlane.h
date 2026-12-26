@@ -13,10 +13,14 @@ class PolePlane final : public juce::Component
 public:
     explicit PolePlane (const Language&);
 
+    // `design` is what the knobs say, `live` where morph and LFO have taken it.
     void setDesign (const FilterDesign& design, const FilterDesign& live, bool moving);
+    void setTarget (const FilterDesign& pointB, bool visible);
+    void setInputPoles (std::vector<Complex>);
 
     std::function<void (double wnHz, double zeta)> onDrag;
-    std::function<void()> onDragStart, onDragEnd;
+    std::function<void (double wnHz, double zeta)> onDragTarget;
+    std::function<void()> onDragStart, onDragEnd, onDragTargetStart, onDragTargetEnd;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -30,15 +34,18 @@ private:
     float radius() const;
     juce::Point<float> toScreen (Complex poleHz) const;
     Complex fromScreen (juce::Point<float>) const;
-    int poleAt (juce::Point<float>) const;
+    int poleAt (juce::Point<float>, const FilterDesign&) const;
+    void paintPoles (juce::Graphics&, const FilterDesign&, juce::Colour, bool active) const;
+    void paintTarget (juce::Graphics&) const;
     juce::Path ray (double zeta, bool upper) const;
     void paintForbiddenRegion (juce::Graphics&, juce::Rectangle<float>) const;
     void paintGrid (juce::Graphics&, juce::Rectangle<float>) const;
     void paintLocus (juce::Graphics&) const;
 
     const Language& language;
-    FilterDesign design, live;
-    bool moving = false, linear = false, hovering = false, touchingBarrier = false;
+    FilterDesign design, live, target;
+    std::vector<Complex> inputPoles;
+    bool moving = false, linear = false, hovering = false, touchingBarrier = false, targetVisible = false, draggingTarget = false;
     int dragged = -1;
     double linearSpan = 1500.0;   // Hz from the origin to the edge in the linear view
     juce::Point<float> grabOffset;

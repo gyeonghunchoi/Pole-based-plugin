@@ -21,8 +21,10 @@ So I want to make a synthesizer filter that is closely tied to control engineeri
   | K35 | 2 | ωn² / (s² + (2 − K)ωn·s + ωn²), ζ = 1 − K/2 | from K = 2 |
   | Moog ladder | 4 | 1 / ((1 + s/ωc)⁴ + K) | from K = 4 |
 
-- **Pro view** for making music: response curve, seven knobs, tempo-synced LFO.
+- **Pro view** for making music: response curve, knobs, tempo-synced LFO.
 - **Lab view** for learning: drag the poles on the s-plane, see the barrier they must not cross, the root locus, magnitude, phase, step response and the equation with live numbers.
+- **Morph**: store a second pole position B and glide between A and B. Damping always stays between its two ends, so every position in between is stable.
+- **Residual**: an observer predicts the incoming sound with an all-pole model. Lean toward the predicted part (body) or the residual (attack, noise). Observer gain L sets how fast it follows. On sustained saw-like sounds the pitch pulses also land in the residual, which makes that side buzzy.
 - **AI prompt**: describe a sound, get a proposal, press Apply or Undo. Uses [Ollama](https://ollama.com) on your own PC, or Claude / OpenAI / Gemini with your API key. Works in a simpler keyword mode without any AI. Requests that are not about the filter are ignored. The key is stored in the Windows Credential Manager, never in a project file.
 - Korean and English.
 - [`matlab/cefilter.m`](matlab/cefilter.m): the same four filters in plain MATLAB, no toolbox needed.
@@ -47,8 +49,8 @@ ctest --test-dir build -C Release
 
 ## Roadmap
 - [x] Filter models, Pro / Lab views, AI prompt, standalone app
-- [ ] Morph: move between two stored pole positions
-- [ ] Residual: observer that splits the sound into predicted part and residual
+- [x] Morph and Residual
+- [ ] Residual without pitch buzz (long-term predictor)
 
 `experiments/` and `matlab/one_pole_lowpass.m` hold the first-order studies this project started from (`pip install -r requirements.txt`).
 

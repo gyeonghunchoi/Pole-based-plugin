@@ -125,6 +125,7 @@ static void saveAndRestore()
     FilterSettings s;
     s.model = 2; s.wnHz = 432.0; s.zeta = 0.123; s.driveDb = 7.5; s.lfoSync = false; s.lfoRateHz = 3.3; s.lfoDivision = 6;
     s.lfoDepth = 1.7; s.lfoShape = 2; s.mixPercent = 60; s.outputDb = -4.0;
+    s.morphPercent = 40; s.morphWnHz = 5000.0; s.morphZeta = 0.2; s.splitPercent = -30; s.trackingPercent = 70;
     s.write (a.state);
     juce::MemoryBlock data;
     a.getStateInformation (data);
@@ -215,6 +216,26 @@ static void screenshots (const juce::File& folder)
     };
 
     const auto set = [] (int model, double wn, double zeta) { return [=] (CEFilterProcessor& p) { FilterSettings s; s.model = model; s.wnHz = wn; s.zeta = zeta; s.write (p.state); }; };
+    shoot ("morph", true, false, [] (CEFilterProcessor& p)
+    {
+        FilterSettings s;
+        s.model = 3; s.wnHz = 200.0; s.zeta = 0.6; s.morphWnHz = 5000.0; s.morphZeta = 0.1; s.morphPercent = 50; s.splitPercent = 30;
+        s.write (p.state);
+        p.setRateAndBufferSizeDetails (48000.0, 512);
+        p.prepareToPlay (48000.0, 512);
+        juce::MidiBuffer midi;
+        TestOscillator osc;
+        osc.prepare (48000.0);
+        osc.noteOn (45);
+        OscillatorSettings o;
+        o.vowelAmount = 1.0;
+        for (int i = 0; i < 50; ++i)
+        {
+            juce::AudioBuffer<float> b (2, 512);
+            osc.render (b.getWritePointer (0), b.getWritePointer (1), 512, o);
+            p.processBlock (b, midi);
+        }
+    });
     shoot ("pro", false, false, set (3, 800, 0.15));
     shoot ("lab_lp", true, false, set (0, 1000, 0.3));
     shoot ("lab_hp", true, false, set (1, 300, 1.4));

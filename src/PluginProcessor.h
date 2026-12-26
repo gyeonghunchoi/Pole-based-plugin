@@ -2,6 +2,7 @@
 
 #include "Parameters.h"
 #include "dsp/FilterEngine.h"
+#include "dsp/Observer.h"
 #include "dsp/TestOscillator.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -42,12 +43,20 @@ public:
     // Natural frequency including the LFO, for drawing.
     std::atomic<float> liveWnHz { 1000.0f };
 
+    // Poles the observer currently sees in the input, in Hz on the s-plane. Message thread only.
+    std::vector<cef::Complex> inputPoles();
+
 private:
     float value (const char* parameterID) const    { return state.getRawParameterValue (parameterID)->load(); }
     cef::EngineSettings readSettings();
     void renderOscillator (juce::AudioBuffer<float>&, juce::MidiBuffer&);
 
     cef::FilterEngine engine;
+    cef::Observer observer;
+    juce::SpinLock modelLock;    // the audio thread only ever tries it
+    cef::Observer::Coefficients sharedModel {};
+    int sharedOrder = 0;
+    double sharedRate = 0.0;
     cef::TestOscillator oscillator;
     bool droneWasOn = false;
 

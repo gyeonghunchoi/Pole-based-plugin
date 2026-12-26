@@ -11,7 +11,9 @@ namespace id
 {
     inline constexpr auto model = "model", wn = "wn", zeta = "zeta", drive = "drive",
                           lfoSync = "lfoSync", lfoRate = "lfoRate", lfoDivision = "lfoDivision",
-                          lfoDepth = "lfoDepth", lfoShape = "lfoShape", mix = "mix", output = "output";
+                          lfoDepth = "lfoDepth", lfoShape = "lfoShape", mix = "mix", output = "output",
+                          morph = "morph", morphWn = "morphWn", morphZeta = "morphZeta",
+                          split = "split", tracking = "tracking";
 
     // Standalone app only.
     inline constexpr auto source = "source", drone = "drone", oscWave = "oscWave", oscUnison = "oscUnison",
@@ -44,6 +46,11 @@ struct FilterSettings
     double lfoDepth = 0.0;
     int lfoShape = 0;
     double mixPercent = 100.0, outputDb = 0.0;
+    double morphPercent = 0.0, morphWnHz = 4000.0, morphZeta = 0.3;    // how far toward point B, and point B
+    double splitPercent = 0.0, trackingPercent = 100.0;                // residual balance and observer speed
+
+    // wn and zeta after morphing, limited to what the model can do.
+    PolePlacement morphed() const;
 
     void limit();
     static FilterSettings read (const juce::AudioProcessorValueTreeState&);

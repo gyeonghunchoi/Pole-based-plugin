@@ -30,6 +30,7 @@ void CEFilterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     oversampling.initProcessing ((size_t) samplesPerBlock);
     engine.prepare (sampleRate * (double) oversampling.getOversamplingFactor());
     oscillator.prepare (sampleRate);
+    observer.prepare (sampleRate);
     droneWasOn = false;
     setLatencySamples (juce::roundToInt (oversampling.getLatencyInSamples()));
     reset();
@@ -39,6 +40,7 @@ void CEFilterProcessor::reset()
 {
     oversampling.reset();
     engine.reset();
+    observer.reset();
 }
 
 EngineSettings CEFilterProcessor::readSettings()
@@ -47,8 +49,9 @@ EngineSettings CEFilterProcessor::readSettings()
 
     EngineSettings s;
     s.model = (Model) p.model;
-    s.wnHz = p.wnHz;
-    s.zeta = p.zeta;
+    const auto poles = p.morphed();
+    s.wnHz = poles.wnHz;
+    s.zeta = poles.zeta;
     s.driveDb = p.driveDb;
     s.lfoDepthOctaves = p.lfoDepth;
     s.lfoShape = (LfoShape) p.lfoShape;
@@ -162,6 +165,9 @@ void CEFilterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             for (int n = 0; n < length; ++n) destination[n] = std::isfinite (source[n]) ? (double) source[n] : 0.0;
         }
 
+        observer.process (work.getArrayOfWritePointers(), numChannels, length, value (id::split) * 0.01, value (id::tracking) * 0.01);
+        if (numChannels == 1) work.copyFrom (1, 0, work, 0, 0, length);
+
         juce::dsp::AudioBlock<double> block (work.getArrayOfWritePointers(), 2, (size_t) length);
         auto up = oversampling.processSamplesUp (block);
         double* channels[] { up.getChannelPointer (0), up.getChannelPointer (1) };
@@ -178,7 +184,34 @@ void CEFilterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         start += length;
     }
 
+    if (const juce::SpinLock::ScopedTryLockType lock (modelLock); lock.isLocked())
+    {
+        sharedModel = observer.getModel();
+        sharedOrder = observer.getOrder();
+        sharedRate = getSampleRate();
+    }
+
     liveWnHz.store ((float) engine.currentWnHz(), std::memory_order_relaxed);
+}
+
+std::vector<Complex> CEFilterProcessor::inputPoles()
+{
+    Observer::Coefficients model;
+    int order;
+    double rate;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (modelLock);
+        model = sharedModel;
+        order = sharedOrder;
+        rate = sharedRate;
+    }
+
+    // An idle observer has A(z) = 1, whose roots all sit at the origin and say nothing.
+    if (order == 0 || std::all_of (model.begin() + 1, model.end(), [] (double c) { return std::abs (c) < 1.0e-6; }))
+        return {};
+
+    return modelPoles (model, order, rate);
 }
 
 void CEFilterProcessor::getStateInformation (juce::MemoryBlock& destination)
