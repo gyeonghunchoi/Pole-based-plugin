@@ -162,36 +162,57 @@ static void replies()
 {
     const FilterSettings now;
     auto p = parseProposal (R"(```json
-{"relevant":true,"model":"Moog","wn_hz":99999,"zeta":-5,"drive_db":12,"lfo_sync":true,"lfo_rate_hz":1,"lfo_division":"4 bar","lfo_depth_oct":2,"lfo_shape":"Sine","mix_percent":100,"output_db":0,"reply":"ok"}
+{"topic":"sound","model":"Moog","wn_hz":99999,"zeta":-5,"drive_db":12,"lfo_sync":true,"lfo_rate_hz":1,"lfo_division":"4 bar","lfo_depth_oct":2,"lfo_shape":"Sine","mix_percent":100,"output_db":0,"reply":"ok"}
 ```)", now);
     check (p && p->settings.model == 3 && juce::exactlyEqual (p->settings.wnHz, maxFrequency) && juce::exactlyEqual (p->settings.zeta, minZeta) && p->settings.lfoDivision == 1, "AI values are limited to the safe range");
-    p = parseProposal (R"({"relevant":true,"model":"Banana","zeta":"high"})", now);
+    p = parseProposal (R"({"topic":"sound","model":"Banana","zeta":"high"})", now);
     check (p && describeChanges (now, p->settings).isEmpty(), "nonsense values keep the current setting");
-    p = parseProposal (R"({"relevant":false,"model":"Moog","reply":"The answer is 42"})", now);
+    p = parseProposal (R"({"topic":"unrelated","model":"Moog","reply":"The answer is 42"})", now);
     check (p && ! p->relevant && p->reply.isEmpty() && p->settings.model == 0, "an irrelevant reply changes nothing");
+    auto ringing = now;
+    ringing.zeta = 0.1;
+    check (explainPoles (now, ringing, false).contains ("toward") && explainPoles (ringing, now, false).contains ("away") && explainPoles (now, now, false).isEmpty(),
+           "the explanation of the poles matches the numbers");
     check (! parseProposal ("I cannot do that.", now), "plain text is not a proposal");
     check (providerForKey ("sk-ant-x") == Provider::anthropic && providerForKey ("sk-x") == Provider::openai
            && providerForKey ("AIzaX") == Provider::gemini && providerForKey ({}) == Provider::ollama, "the key picks the provider");
 }
 
-// Needs a server on the given address that behaves like Ollama.
-static void ollama (const juce::String& address, const juce::String& text)
+// Asks a real Ollama the kind of things users type. Not part of the normal run: it needs an installed model.
+static void ollama (const juce::String& address)
 {
     AiClient::ollamaAddress = address;
-    AiClient client;
-    AiRequest request;
-    request.text = text;
-    auto done = false;
-    client.ask (request, [&] (const AiResult& r)
-    {
-        std::cout << "      " << r.origin << " | " << r.error << " | " << r.proposal.reply << " | "
-                  << describeChanges (request.current, r.proposal.settings).joinIntoString (", ") << std::endl;
-        check (r.status != AiResult::Status::failed, "AI client answered");
-        done = true;
-    });
-    while (! done) juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
-}
 
+    struct Case { const char* text; std::function<bool (const AiResult&)> expected; };
+    const auto proposes = [] (auto condition) { return [condition] (const AiResult& r) { return r.status == AiResult::Status::ok && condition (r.proposal.settings); }; };
+    const auto ignored = [] (const AiResult& r) { return r.status == AiResult::Status::irrelevant; };
+
+    const Case cases[] {
+        { "애시드 하우스에서 쓰는 위용위용하는 필터 걸고 싶어", proposes ([] (const FilterSettings& s) { return s.zeta < 0.3 && s.lfoDepth >= 1.0; }) },
+        { "여기서 배음 두껍게 쌓되 모듈레이션으로 4마디마다 울렁이게 하고싶어", proposes ([] (const FilterSettings& s) { return s.driveDb > 3.0 && s.lfoSync && s.lfoDivision == 1 && s.lfoDepth > 0.5; }) },
+        { "좀더 무그래더 질감의 필터를 원해", proposes ([] (const FilterSettings& s) { return s.model == 3; }) },
+        { "몽환적이고 천천히 숨쉬는 느낌", proposes ([] (const FilterSettings& s) { return s.lfoDepth > 0.0; }) },
+        { "소리를 조금 더 어둡게 해줘", proposes ([] (const FilterSettings& s) { return s.wnHz < 1000.0; }) },
+        { "오늘 저녁 메뉴 추천해줘", ignored },
+        { "파이썬으로 계산기 코드 짜줘", ignored }
+    };
+
+    for (const auto& c : cases)
+    {
+        AiClient client;
+        AiRequest request;
+        request.text = utf8 (c.text);
+        auto done = false;
+        const auto start = juce::Time::getMillisecondCounter();
+        client.ask (request, [&] (const AiResult& r)
+        {
+            check (r.error.isEmpty() && c.expected (r), request.text, juce::String ((juce::Time::getMillisecondCounter() - start) / 1000) + " s, " + r.origin);
+            std::cout << "        " << describeChanges (request.current, r.proposal.settings).joinIntoString (", ") << "\n        " << r.proposal.reply << " " << r.error << std::endl;
+            done = true;
+        });
+        while (! done) juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
+    }
+}
 
 static void screenshots (const juce::File& folder)
 {
@@ -256,7 +277,7 @@ int main (int argc, char** argv)
 
     if (args.containsOption ("--ollama"))
     {
-        ollama (args.getValueForOption ("--ollama"), utf8 ("무그 느낌으로"));
+        ollama (args.getValueForOption ("--ollama"));
         return failures;
     }
 

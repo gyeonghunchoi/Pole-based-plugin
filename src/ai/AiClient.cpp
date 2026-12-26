@@ -84,14 +84,25 @@ void AiClient::run()
 AiResult AiClient::answer()
 {
     AiResult result;
-    const auto text = askModel (result.origin, result.error);
+    const auto draft = proposeFromRules (request.text, request.current, request.korean);
+    const auto text = askModel (draft, result.origin, result.error);
 
     if (text.isNotEmpty())
     {
         if (auto parsed = parseProposal (text, request.current))
         {
-            result.proposal = *parsed;
-            result.status = parsed->relevant ? AiResult::Status::ok : AiResult::Status::irrelevant;
+            // Small models sometimes dismiss a request that plainly names a sound. Then the keywords win.
+            const auto wronglyDismissed = ! parsed->relevant && draft.relevant;
+            result.proposal = wronglyDismissed ? draft : *parsed;
+            result.status = result.proposal.relevant ? AiResult::Status::ok : AiResult::Status::irrelevant;
+
+            if (parsed->relevant)
+                {
+                auto reply = parsed->reply;
+                if (reply.isNotEmpty() && ! juce::String (".!?").containsChar (reply.getLastCharacter())) reply << ".";
+                result.proposal.reply = (reply + " " + explainPoles (request.current, parsed->settings, request.korean)).trim();
+            }
+
             return result;
         }
 
@@ -99,7 +110,7 @@ AiResult AiClient::answer()
     }
 
     // No AI available: fall back to the built-in rules.
-    result.proposal = proposeFromRules (request.text, request.current, request.korean);
+    result.proposal = draft;
     result.origin = utf8 (request.korean ? "기본 규칙" : "Built-in rules");
     result.status = result.proposal.relevant ? AiResult::Status::ok : AiResult::Status::irrelevant;
     return result;
@@ -141,11 +152,11 @@ juce::var AiClient::http (const juce::String& address, const juce::String& heade
     return {};
 }
 
-juce::String AiClient::askModel (juce::String& origin, juce::String& error)
+juce::String AiClient::askModel (const Proposal& draft, juce::String& origin, juce::String& error)
 {
     const auto provider = providerForKey (request.apiKey);
     const auto system = systemPrompt (request.korean);
-    const auto prompt = userPrompt (request.text, request.current);
+    const auto prompt = userPrompt (request.text, request.current, draft, request.korean);
     const auto schema = proposalSchema();
     auto model = request.modelName.trim().isNotEmpty() ? request.modelName.trim() : defaultModel (provider);
     constexpr auto cloudTimeout = 90000;

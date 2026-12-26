@@ -47,7 +47,7 @@ public:
 private:
     void run() override;
     AiResult answer();
-    juce::String askModel (juce::String& origin, juce::String& error);
+    juce::String askModel (const Proposal& draft, juce::String& origin, juce::String& error);
     juce::var http (const juce::String& url, const juce::String& headers, const juce::var* body, int timeoutMs, juce::String& error);
 
     AiRequest request;

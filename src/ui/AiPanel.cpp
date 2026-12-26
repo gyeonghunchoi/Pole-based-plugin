@@ -188,7 +188,7 @@ void AiPanel::send()
 
     waiting = true;
     proposal.reset();
-    message = language ("생각하는 중이에요… Ollama는 처음 한 번이 오래 걸릴 수 있어요.", "Thinking… the first Ollama request can take a while.");
+    message = language ("생각하는 중이에요… Ollama는 그래픽카드가 없으면 1분쯤 걸릴 수 있어요.", "Thinking… Ollama can take about a minute without a graphics card.");
     detail = {};
     updateButtons();
     client.ask (std::move (request), [this] (const AiResult& result) { show (result); });

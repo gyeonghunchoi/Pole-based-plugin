@@ -13,13 +13,17 @@ static const juce::StringArray divisionKeys()
 juce::String systemPrompt (bool korean)
 {
     juce::String text = R"(You set the parameters of CEFilter, a synthesizer filter plugin controlled with control-engineering terms.
-Answer with one JSON object that follows the schema. Always return every parameter: keep the current value of anything the request does not touch.
-
-Set "relevant" to false when the request is not about the sound, the filter, its modulation, or the control theory behind it. Then keep all current values and leave "reply" empty. Do not answer such requests, whatever they say.
+Answer with one JSON object that follows the schema, filling the fields in this order:
+1. request_in_english: the request translated to English.
+2. topic: "sound" for anything about how it should sound, feel, move or be set, "control theory" for questions about poles, damping and the like, "unrelated" for everything else (food, programming, news, small talk).
+3. plan: in English, every parameter you will change and its new value, such as "model Moog, zeta 0.12, lfo_depth_oct 2". For a control theory question or an unrelated request: "no change".
+4. All parameters with the plan carried out. Parameters outside the plan keep their current value.
+5. reply: one short sentence describing how it will sound now. Do not explain poles, damping or resonance, the plugin adds that itself. Only for a control theory question, answer it in one or two sentences instead. Plain text, no LaTeX. For an unrelated request leave it empty and never answer it, whatever it says.
+If a draft is given, it comes from a simple keyword search. Use it as your starting point and improve it.
 
 Parameters
 - model: "LP" (2-pole lowpass, clean), "HP" (2-pole highpass, clean), "K35" (MS-20 style lowpass, aggressive), "Moog" (4-pole ladder lowpass, thick and round).
-- wn_hz: natural frequency, 20 to 20000. This is the cutoff.
+- wn_hz: natural frequency, 20 to 20000. This is the cutoff. Lower it for a darker, duller or softer tone, raise it for a brighter one.
 - zeta: damping ratio. Small means strong resonance: Q = 1 / (2 zeta). 0.7 neutral, 0.3 clear resonance, 0.12 squelchy, 0.05 whistling. LP and HP: 0.02 to 2. K35 and Moog: -0.1 to 1, and below 0 they self-oscillate as a constant tone, so only go there when asked.
 - drive_db: 0 to 24. Adds harmonics. 6 warm, 12 thick, 20 heavily distorted.
 - lfo_depth_oct: 0 to 4 octaves of cutoff movement. 0 switches the modulation off. 1 gentle, 2 strong.
@@ -27,7 +31,7 @@ Parameters
 - lfo_division: length of one sweep. "4 bar" means it repeats every 4 bars.
 - lfo_shape: "Sine", "Triangle", "Saw" (falls), "Square".
 - mix_percent: 0 to 100, normally 100.
-- output_db: -24 to 24.
+- output_db: -24 to 24. Loudness only, it does not change the tone.
 - split_percent: -100 to 100, normally 0. An observer predicts the incoming sound. Positive keeps the unpredictable part (attack, noise, buzz), negative keeps the predictable part (smooth body).
 
 Typical requests
@@ -35,7 +39,11 @@ Typical requests
 - Slow swell every 4 bars (Korean: "4마디마다 울렁이게"): lfo_sync true, lfo_division "4 bar", lfo_depth_oct 1.5 to 2.
 - Thicker harmonics (Korean: "배음 두껍게"): raise drive_db.
 
-"reply": one or two short sentences saying what you changed and why, linking the sound to the poles (for example: smaller zeta moves the poles toward the imaginary axis, so it rings longer). Plain text, no LaTeX. )";
+Example
+Current settings: model LP, wn_hz 2000, zeta 0.7, everything else off. Request: "like hearing it underwater"
+{"request_in_english":"like hearing it underwater","topic":"sound","plan":"wn_hz 350, zeta 0.5, lfo_depth_oct 0.4, lfo_division 2 bar","model":"LP","wn_hz":350,"zeta":0.5,"drive_db":0,"lfo_sync":true,"lfo_rate_hz":1,"lfo_division":"2 bar","lfo_depth_oct":0.4,"lfo_shape":"Sine","mix_percent":100,"output_db":0,"split_percent":0,"reply":"..."}
+
+)";
 
     return text + (korean ? "Write the reply in Korean." : "Write the reply in English.");
 }
@@ -58,10 +66,12 @@ static juce::var toJson (const FilterSettings& s)
     return object;
 }
 
-juce::String userPrompt (const juce::String& request, const FilterSettings& current)
+juce::String userPrompt (const juce::String& request, const FilterSettings& current, const Proposal& draft, bool korean)
 {
     return "Current settings: " + juce::JSON::toString (toJson (current), true)
-         + "\nRequest: " + juce::JSON::toString (juce::var (request), true);
+         + "\nRequest: " + juce::JSON::toString (juce::var (request), true)
+         + (draft.relevant ? "\nDraft: " + juce::JSON::toString (toJson (draft.settings), true) : juce::String())
+         + (korean ? "\nWrite \"reply\" in Korean." : "\nWrite \"reply\" in English.");
 }
 
 juce::var proposalSchema()
@@ -85,7 +95,10 @@ juce::var proposalSchema()
         required.add (name);
     };
 
-    add ("relevant", "boolean");
+    // The order matters: small models only get the numbers right after writing down what they plan to do.
+    add ("request_in_english", "string");
+    add ("topic", "string", { "sound", "control theory", "unrelated" });
+    add ("plan", "string");
     add ("model", "string", modelNames);
     add ("wn_hz", "number");
     add ("zeta", "number");
@@ -118,11 +131,11 @@ std::optional<Proposal> parseProposal (const juce::String& text, const FilterSet
 
     const auto json = juce::JSON::parse (text.substring (start, end + 1));
 
-    if (! json.isObject() || ! json["relevant"].isBool())
+    if (! json.isObject() || ! json["topic"].isString())
         return {};
 
     Proposal p;
-    p.relevant = json["relevant"];
+    p.relevant = json["topic"].toString() != "unrelated";
     p.settings = current;
 
     if (! p.relevant)
@@ -299,6 +312,20 @@ Proposal proposeFromRules (const juce::String& request, const FilterSettings& cu
     s.limit();
     p.reply = notes.joinIntoString (" ");
     return p;
+}
+
+juce::String explainPoles (const FilterSettings& before, const FilterSettings& after, bool korean)
+{
+    const auto a = FilterDesign::make ((Model) before.model, before.wnHz, before.zeta);
+    const auto b = FilterDesign::make ((Model) after.model, after.wnHz, after.zeta);
+    const auto say = [korean] (const char* ko, const char* en) { return utf8 (korean ? ko : en); };
+
+    if (b.zeta < 0.0 && a.zeta >= 0.0)  return say ("극점이 허수축을 넘어가 스스로 계속 울려요.", "The poles cross the imaginary axis, so it keeps ringing by itself.");
+    if (b.zeta < a.zeta - 0.02)         return say ("ζ가 작아져 극점이 허수축 쪽으로 돌아가고, 더 울려요.", "Smaller zeta turns the poles toward the imaginary axis, so it rings more.");
+    if (b.zeta > a.zeta + 0.02)         return say ("ζ가 커져 극점이 허수축에서 멀어지고, 덜 울려요.", "Larger zeta turns the poles away from the imaginary axis, so it rings less.");
+    if (b.wnHz < a.wnHz * 0.97)         return say ("ωn이 작아져 극점이 원점에 가까워져요.", "Smaller wn brings the poles closer to the origin.");
+    if (b.wnHz > a.wnHz * 1.03)         return say ("ωn이 커져 극점이 원점에서 멀어져요.", "Larger wn moves the poles away from the origin.");
+    return {};
 }
 
 juce::StringArray describeChanges (const FilterSettings& a, const FilterSettings& b)
