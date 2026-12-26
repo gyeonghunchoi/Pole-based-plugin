@@ -19,14 +19,14 @@ struct OscillatorSettings
 class TestOscillator
 {
 public:
-    static constexpr int maxVoices = 8;
+    static constexpr int maxVoices = 16;
     static constexpr int maxUnison = 7;
 
     void prepare (double newSampleRate)
     {
         sampleRate = newSampleRate;
         attack = 1.0 - std::exp (-1.0 / (0.003 * sampleRate));
-        release = 1.0 - std::exp (-1.0 / (0.08 * sampleRate));
+        release = 1.0 - std::exp (-1.0 / (0.025 * sampleRate));
         reset();
     }
 

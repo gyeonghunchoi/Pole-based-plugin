@@ -16,6 +16,8 @@ public:
     // `design` is what the knobs say, `live` where morph and LFO have taken it.
     void setDesign (const FilterDesign& design, const FilterDesign& live, bool moving);
     void setTarget (const FilterDesign& pointB, bool visible);
+    void setGuideMode()    { guide = true; }    // hides what only concerns the running sound
+    void setLinear (bool);
     void setInputPoles (std::vector<Complex>);
 
     std::function<void (double wnHz, double zeta)> onDrag;
@@ -40,12 +42,13 @@ private:
     juce::Path ray (double zeta, bool upper) const;
     void paintForbiddenRegion (juce::Graphics&, juce::Rectangle<float>) const;
     void paintGrid (juce::Graphics&, juce::Rectangle<float>) const;
+    void paintCeiling (juce::Graphics&) const;
     void paintLocus (juce::Graphics&) const;
 
     const Language& language;
     FilterDesign design, live, target;
     std::vector<Complex> inputPoles;
-    bool moving = false, linear = false, hovering = false, touchingBarrier = false, targetVisible = false, draggingTarget = false;
+    bool moving = false, linear = false, hovering = false, touchingBarrier = false, targetVisible = false, draggingTarget = false, touchingCeiling = false, guide = false;
     int dragged = -1;
     double linearSpan = 1500.0;   // Hz from the origin to the edge in the linear view
     juce::Point<float> grabOffset;

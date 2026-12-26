@@ -31,6 +31,7 @@ void CEFilterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     engine.prepare (sampleRate * (double) oversampling.getOversamplingFactor());
     oscillator.prepare (sampleRate);
     observer.prepare (sampleRate);
+    inputModel.prepare (sampleRate);
     droneWasOn = false;
     setLatencySamples (juce::roundToInt (oversampling.getLatencyInSamples()));
     reset();
@@ -41,7 +42,11 @@ void CEFilterProcessor::reset()
     oversampling.reset();
     engine.reset();
     observer.reset();
+    inputModel.reset();
 }
+
+// LFO phase at the current position of a looping tune.
+static double tunePhase (double seconds, double bpm, double quartersPerCycle)    { return seconds * bpm / 60.0 / quartersPerCycle; }
 
 EngineSettings CEFilterProcessor::readSettings()
 {
@@ -83,6 +88,13 @@ EngineSettings CEFilterProcessor::readSettings()
         if (position.hasValue() && position->getIsPlaying())
             if (const auto quarters = position->getPpqPosition(); quarters.hasValue())
                 engine.setLfoPhase (*quarters / quartersPerCycle);
+
+        // In the standalone app the tune takes the role of the DAW.
+        if (const auto* tune = player.current(); isStandalone && tune != nullptr)
+        {
+            s.lfoRateHz = tune->bpm / 60.0 / quartersPerCycle;
+            if (tune->steadyTempo) engine.setLfoPhase (tunePhase (player.secondsAtBlockStart(), tune->bpm, quartersPerCycle));
+        }
     }
 
     return s;
@@ -91,6 +103,7 @@ EngineSettings CEFilterProcessor::readSettings()
 void CEFilterProcessor::renderOscillator (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     const auto numSamples = buffer.getNumSamples();
+    player.process (midi, numSamples, getSampleRate());
     keyboard.processNextMidiBuffer (midi, 0, numSamples, true);
 
     const auto drone = value (id::drone) > 0.5f;
@@ -128,7 +141,11 @@ void CEFilterProcessor::renderOscillator (juce::AudioBuffer<float>& buffer, juce
 
         if (message.isNoteOn())             oscillator.noteOn (message.getNoteNumber());
         else if (message.isNoteOff())       oscillator.noteOff (message.getNoteNumber());
-        else if (message.isAllNotesOff())   oscillator.allNotesOff();
+        else if (message.isAllNotesOff())
+        {
+            oscillator.allNotesOff();
+            if (drone) oscillator.noteOn (droneNote);
+        }
     }
 
     renderUntil (numSamples);
@@ -165,8 +182,17 @@ void CEFilterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             for (int n = 0; n < length; ++n) destination[n] = std::isfinite (source[n]) ? (double) source[n] : 0.0;
         }
 
+        inputModel.process (work.getArrayOfReadPointers(), numChannels, length);
         observer.process (work.getArrayOfWritePointers(), numChannels, length, value (id::split) * 0.01, value (id::tracking) * 0.01);
         if (numChannels == 1) work.copyFrom (1, 0, work, 0, 0, length);
+
+        if ((sinceLevelPoint += length) >= 512)
+        {
+            sinceLevelPoint = 0;
+            const auto index = levelCount.load (std::memory_order_relaxed);
+            levels[index % levelHistory].store ({ (float) observer.getLevel(), (float) observer.getPredicted() }, std::memory_order_relaxed);
+            levelCount.store (index + 1, std::memory_order_release);
+        }
 
         juce::dsp::AudioBlock<double> block (work.getArrayOfWritePointers(), 2, (size_t) length);
         auto up = oversampling.processSamplesUp (block);
@@ -186,8 +212,8 @@ void CEFilterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     if (const juce::SpinLock::ScopedTryLockType lock (modelLock); lock.isLocked())
     {
-        sharedModel = observer.getModel();
-        sharedOrder = observer.getOrder();
+        sharedModel = inputModel.getModel();
+        sharedOrder = inputModel.getOrder();
         sharedRate = getSampleRate();
     }
 
@@ -196,7 +222,7 @@ void CEFilterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
 std::vector<Complex> CEFilterProcessor::inputPoles()
 {
-    Observer::Coefficients model;
+    InputModel::Coefficients model;
     int order;
     double rate;
 
@@ -207,7 +233,7 @@ std::vector<Complex> CEFilterProcessor::inputPoles()
         rate = sharedRate;
     }
 
-    // An idle observer has A(z) = 1, whose roots all sit at the origin and say nothing.
+    // Silence has A(z) = 1, whose roots all sit at the origin and say nothing.
     if (order == 0 || std::all_of (model.begin() + 1, model.end(), [] (double c) { return std::abs (c) < 1.0e-6; }))
         return {};
 

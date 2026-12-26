@@ -4,6 +4,7 @@
 #include "dsp/FilterEngine.h"
 #include "dsp/Observer.h"
 #include "dsp/TestOscillator.h"
+#include "midi/MidiPlayer.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
@@ -39,11 +40,18 @@ public:
     const bool isStandalone;
     juce::AudioProcessorValueTreeState state;
     juce::MidiKeyboardState keyboard;   // on-screen keyboard of the standalone app
+    cef::MidiPlayer player;             // riffs and MIDI files, standalone app only
 
     // Natural frequency including the LFO, for drawing.
     std::atomic<float> liveWnHz { 1000.0f };
 
-    // Poles the observer currently sees in the input, in Hz on the s-plane. Message thread only.
+    // Loudness (y) and what the level observer predicted (x^), once every 512 samples or so, for drawing.
+    struct LevelPoint { float level, predicted; };
+    static constexpr int levelHistory = 256;
+    std::array<std::atomic<LevelPoint>, levelHistory> levels {};
+    std::atomic<uint32_t> levelCount { 0 };
+
+    // Poles found in the input, in Hz on the s-plane. Message thread only.
     std::vector<cef::Complex> inputPoles();
 
 private:
@@ -52,9 +60,11 @@ private:
     void renderOscillator (juce::AudioBuffer<float>&, juce::MidiBuffer&);
 
     cef::FilterEngine engine;
-    cef::Observer observer;
+    cef::LevelObserver observer;
+    cef::InputModel inputModel;
+    int sinceLevelPoint = 0;
     juce::SpinLock modelLock;    // the audio thread only ever tries it
-    cef::Observer::Coefficients sharedModel {};
+    cef::InputModel::Coefficients sharedModel {};
     int sharedOrder = 0;
     double sharedRate = 0.0;
     cef::TestOscillator oscillator;

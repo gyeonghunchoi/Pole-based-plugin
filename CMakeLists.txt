@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(CEFilter VERSION 0.1.0 LANGUAGES C CXX)
+project(CEFilter VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,8 @@ juce_add_plugin(CEFilter
   NEEDS_MIDI_OUTPUT FALSE
   NEEDS_WEB_BROWSER FALSE
   NEEDS_CURL TRUE
+  ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png"
+  ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon_small.png"
   MICROPHONE_PERMISSION_ENABLED TRUE
   MICROPHONE_PERMISSION_TEXT "CEFilter filters the sound of your audio input.")
 
@@ -50,7 +52,10 @@ set(CEFILTER_SOURCES
   src/ai/AiClient.cpp
   src/ai/KeyVault.cpp
   src/ai/Proposal.cpp
+  src/midi/MidiPlayer.cpp
   src/ui/AiPanel.cpp
+  src/ui/FilterGuide.cpp
+  src/ui/OscillatorPanel.cpp
   src/ui/Plots.cpp
   src/ui/PluginEditor.cpp
   src/ui/PolePlane.cpp

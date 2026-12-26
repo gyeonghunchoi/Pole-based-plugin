@@ -22,9 +22,9 @@ Answer with one JSON object that follows the schema, filling the fields in this 
 If a draft is given, it comes from a simple keyword search. Use it as your starting point and improve it.
 
 Parameters
-- model: "LP" (2-pole lowpass, clean), "HP" (2-pole highpass, clean), "K35" (MS-20 style lowpass, aggressive), "Moog" (4-pole ladder lowpass, thick and round).
+- model: "LP" (2-pole lowpass, clean), "HP" (2-pole highpass, clean), "K35" (MS-20 style lowpass, aggressive), "Moog" (4-pole ladder lowpass, thick and round), "BP" (bandpass, thin like a telephone or radio), "Notch" (removes one frequency, phaser-like when it moves), "Diode" (TB-303 style ladder lowpass, rubbery acid squelch), "K35 HP" (MS-20 style highpass, thin and sharp), "Comb" (metallic, like a plucked string or a robot).
 - wn_hz: natural frequency, 20 to 20000. This is the cutoff. Lower it for a darker, duller or softer tone, raise it for a brighter one.
-- zeta: damping ratio. Small means strong resonance: Q = 1 / (2 zeta). 0.7 neutral, 0.3 clear resonance, 0.12 squelchy, 0.05 whistling. LP and HP: 0.02 to 2. K35 and Moog: -0.1 to 1, and below 0 they self-oscillate as a constant tone, so only go there when asked.
+- zeta: damping ratio. Small means strong resonance: Q = 1 / (2 zeta). 0.7 neutral, 0.3 clear resonance, 0.12 squelchy, 0.05 whistling. LP, HP, BP and Notch: 0.02 to 2. Comb: 0.02 to 0.3, 0.03 rings clearly. K35, K35 HP, Moog and Diode: -0.1 to 1, and below 0 they self-oscillate as a constant tone, so only go there when asked.
 - drive_db: 0 to 24. Adds harmonics. 6 warm, 12 thick, 20 heavily distorted.
 - lfo_depth_oct: 0 to 4 octaves of cutoff movement. 0 switches the modulation off. 1 gentle, 2 strong.
 - lfo_sync: true follows the DAW tempo with lfo_division, false uses lfo_rate_hz (0.02 to 20).
@@ -32,10 +32,10 @@ Parameters
 - lfo_shape: "Sine", "Triangle", "Saw" (falls), "Square".
 - mix_percent: 0 to 100, normally 100.
 - output_db: -24 to 24. Loudness only, it does not change the tone.
-- split_percent: -100 to 100, normally 0. An observer predicts the incoming sound. Positive keeps the unpredictable part (attack, noise, buzz), negative keeps the predictable part (smooth body).
+- split_percent: -100 to 100, normally 0. Positive keeps only the start of every note (plucky, percussive), negative softens the start (notes swell in).
 
 Typical requests
-- Acid house, 303, squelchy "wow wow" (Korean: "위용위용"): Moog, wn_hz 400 to 800, zeta 0.1 to 0.15, drive_db 6 to 10, lfo_depth_oct about 2, lfo_sync true, lfo_division "1/4" or "1/2".
+- Acid house, 303, squelchy "wow wow" (Korean: "위용위용"): Diode, wn_hz 400 to 800, zeta 0.1 to 0.15, drive_db 6 to 10, lfo_depth_oct about 2, lfo_sync true, lfo_division "1/4" or "1/2".
 - Slow swell every 4 bars (Korean: "4마디마다 울렁이게"): lfo_sync true, lfo_division "4 bar", lfo_depth_oct 1.5 to 2.
 - Thicker harmonics (Korean: "배음 두껍게"): raise drive_db.
 
@@ -216,10 +216,10 @@ Proposal proposeFromRules (const juce::String& request, const FilterSettings& cu
 
     if (has ({ "애시드", "애씨드", "acid", "303", "위용", "squelch", "wow wow" }))
     {
-        s.model = 3; s.wnHz = 500.0; s.zeta = 0.12; s.driveDb = juce::jmax (s.driveDb, 8.0);
+        s.model = 6; s.wnHz = 500.0; s.zeta = 0.12; s.driveDb = juce::jmax (s.driveDb, 8.0);
         s.lfoSync = true; s.lfoDivision = 5; s.lfoDepth = 2.0; s.lfoShape = 0;
-        note ("무그 래더의 극점을 허수축 가까이(ζ 0.12) 두어 삑삑거리게 하고, LFO로 ωn을 박자마다 흔들어요.",
-              "Puts the ladder's poles close to the imaginary axis (zeta 0.12) so it squelches, and sweeps wn every beat.");
+        note ("TB-303 계열 다이오드 래더의 극점을 허수축 가까이(ζ 0.12) 두어 삑삑거리게 하고, LFO로 ωn을 박자마다 흔들어요.",
+              "Puts the poles of the 303 style diode ladder close to the imaginary axis (zeta 0.12) so it squelches, and sweeps wn every beat.");
     }
 
     if (has ({ "무그", "래더", "moog", "ladder" }))
@@ -230,8 +230,29 @@ Proposal proposeFromRules (const juce::String& request, const FilterSettings& cu
     }
     else if (has ({ "k35", "ms-20", "ms20", "korg", "코르그" }))
     {
-        s.model = 2;
+        s.model = has ({ "하이패스", "하이 패스", "highpass", "high pass", "high-pass" }) ? 7 : 2;
         note ("K35로 바꿔요. 피드백 안에서 포화가 일어나 거칠어져요.", "Switches to K35, whose feedback loop saturates and turns rough.");
+    }
+    else if (has ({ "다이오드", "diode" }))
+    {
+        s.model = 6;
+        note ("TB-303 계열 다이오드 래더로 바꿔요. 울림이 커지면 쫀득하게 삑삑거려요.", "Switches to the 303 style diode ladder, which squelches as the resonance grows.");
+    }
+    else if (has ({ "밴드패스", "밴드 패스", "bandpass", "band pass", "band-pass", "전화기", "라디오", "telephone", "radio" }))
+    {
+        s.model = 4;
+        note ("밴드패스로 바꿔 ωn 근처만 남겨요.", "Switches to the bandpass, which keeps only the area around wn.");
+    }
+    else if (has ({ "노치", "notch", "페이저", "phaser" }))
+    {
+        s.model = 5;
+        note ("노치로 바꿔 ωn만 지워요. LFO로 움직이면 페이저처럼 들려요.", "Switches to the notch, which removes wn. Moved by the LFO it sounds like a phaser.");
+    }
+    else if (has ({ "콤 필터", "콤필터", "comb", "금속", "메탈릭", "로봇", "metallic", "robot" }))
+    {
+        s.model = 8;
+        s.zeta = 0.03;
+        note ("콤 필터로 바꿔 줄을 튕긴 듯한 금속성 울림을 만들어요.", "Switches to the comb for a metallic, string-like ring.");
     }
     else if (has ({ "하이패스", "하이 패스", "highpass", "high pass", "high-pass", "저음 빼", "저음을 빼", "저역 컷" }))
     {
@@ -250,11 +271,11 @@ Proposal proposeFromRules (const juce::String& request, const FilterSettings& cu
         note (less ? "Drive를 낮춰 배음을 줄여요." : "Drive를 올려 배음을 더해요.", less ? "Lowers Drive for fewer harmonics." : "Raises Drive to add harmonics.");
     }
 
-    if (has ({ "어택", "타격", "attack", "punch", "잔차", "residual" }))
+    if (has ({ "어택", "타격", "톡톡", "또렷", "attack", "punch", "잔차", "residual" }))
     {
         s.splitPercent += less ? -40.0 : 40.0;
-        note (less ? "관측기가 예측한 부드러운 울림 쪽으로 옮겨 어택을 줄여요." : "관측기가 예측하지 못한 잔차(어택·잡음)를 더 남겨요.",
-              less ? "Leans toward the part the observer can predict, for a softer attack." : "Keeps more of the residual, the attack and noise the observer cannot predict.");
+        note (less ? "관측기가 예측한 울림 쪽으로 옮겨 음이 부드럽게 시작해요." : "관측기가 예측하지 못한 잔차, 즉 음의 시작을 더 남겨 또렷하게 해요.",
+              less ? "Leans toward the part the observer can predict, so notes start softly." : "Keeps more of the residual, the start of each note that the observer cannot predict.");
     }
 
     const auto bars = numberBefore (text, { utf8 ("마디"), "bar" });

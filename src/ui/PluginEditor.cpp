@@ -9,7 +9,7 @@ namespace cef
 
 static const juce::Identifier labProperty ("labView");
 
-MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
+MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state), scope (p, language)
 {
     language.korean = userSettings().getBoolValue ("korean", true);
     lab = state.state.getProperty (labProperty, false);
@@ -23,7 +23,23 @@ MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
         userSettings().saveIfNeeded();
         refreshTexts();
     };
-    modelSwitch.onSelect = [this] (int i) { selectModel (i); };
+    modelSwitch.onSelect = [this] (int i)
+    {
+        if (i < (int) std::size (mainModels)) selectModel (mainModels[i]);
+        else showOthers (! others.isVisible());
+    };
+    modelSwitch.onReselect = [this] (int i) { showOthers (i == (int) std::size (mainModels) && ! others.isVisible()); };
+    others.onSelect = [this] (Model m) { selectModel (m); };
+    others.onHelp = [this] (Model m) { selectModel (m); showGuide (m); };
+    helpButton.setButtonText ("?");
+    helpButton.onClick = [this] { if (guide.isVisible()) closeGuide(); else showGuide ((Model) FilterSettings::read (state).model); };
+    guide.onClose = [this] { closeGuide(); };
+    guide.onUse = [this] (double wn, double zeta)
+    {
+        gesture (true, id::wn, id::zeta);
+        drag (wn, zeta);
+        gesture (false, id::wn, id::zeta);
+    };
     shapeSwitch.onSelect = [this] (int i) { setParameter (state, id::lfoShape, i); };
 
     wnKnob.attach (state, id::wn);
@@ -68,20 +84,36 @@ MainView::MainView (CEFilterProcessor& p) : processor (p), state (p.state)
 
     for (auto* c : std::initializer_list<juce::Component*> { &modeSwitch, &languageSwitch, &modelSwitch, &shapeSwitch, &response, &phase, &step, &plane,
                                                              &wnKnob, &zetaKnob, &feedbackKnob, &driveKnob, &rateKnob, &depthKnob, &mixKnob, &outputKnob,
-                                                             &morphKnob, &splitKnob, &trackingKnob, &storeButton, &swapButton, &syncButton, &ai })
+                                                             &morphKnob, &splitKnob, &trackingKnob, &scope, &storeButton, &swapButton, &syncButton, &helpButton, &ai })
         addAndMakeVisible (c);
 
     if (processor.isStandalone)
     {
-        oscillator = std::make_unique<OscillatorPanel> (state, processor.keyboard, language);
+        oscillator = std::make_unique<OscillatorPanel> (processor, language);
         addAndMakeVisible (*oscillator);
     }
 
+    addChildComponent (guide);
+    addChildComponent (others);
     addChildComponent (aiSettings);
+
+    // Buttons must not take the keyboard: Space holds a note and letters play the piano.
+    const std::function<void (juce::Component&)> leaveKeyboard = [&] (juce::Component& parent)
+    {
+        for (auto* c : parent.getChildren())
+        {
+            if (dynamic_cast<juce::TextEditor*> (c) != nullptr) continue;
+            c->setWantsKeyboardFocus (false);
+            leaveKeyboard (*c);
+        }
+    };
+    leaveKeyboard (*this);
+    setWantsKeyboardFocus (true);
+    addMouseListener (this, true);
 
     updateDesign();
     refreshTexts();
-    setSize (width, pluginHeight + (oscillator != nullptr ? oscillatorHeight + 10 : 0));
+    setSize (width, pluginHeight + (oscillator != nullptr ? OscillatorPanel::height + 10 : 0));
     startTimerHz (30);
 }
 
@@ -121,17 +153,62 @@ void MainView::swapAB()
     updateDesign();
 }
 
-void MainView::selectModel (int index)
+void MainView::selectModel (Model model)
 {
+    showOthers (false);
     auto s = FilterSettings::read (state);
-    s.model = index;
+    s.model = (int) model;
     s.limit();   // brings zeta into the range this model can do
     s.write (state);
     updateDesign();
 }
 
+void MainView::showOthers (bool visible)
+{
+    others.setVisible (visible);
+    if (visible) others.toFront (false);
+}
+
+void MainView::showGuide (Model model)
+{
+    showOthers (false);
+    if (! lab) setLab (true);
+    guide.show (model);
+}
+
+void MainView::closeGuide()    { guide.hide(); }
+
+// Any click outside a text box gives the keyboard back to the piano, and closes the list of filters.
+void MainView::mouseDown (const juce::MouseEvent& e)
+{
+    const auto within = [&e] (juce::Component& c) { return e.originalComponent == &c || c.isParentOf (e.originalComponent); };
+    if (! within (others) && ! within (modelSwitch)) showOthers (false);
+
+    if (dynamic_cast<juce::TextEditor*> (e.originalComponent) == nullptr && processor.isStandalone && isShowing())
+        grabKeyboardFocus();
+}
+
+bool MainView::keyPressed (const juce::KeyPress& key)    // claims the keys so that Windows does not beep
+{
+    return oscillator != nullptr && OscillatorPanel::usesKey (key);
+}
+
+void MainView::parentHierarchyChanged()
+{
+    if (processor.isStandalone)
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainView> (this)] { if (safe != nullptr && safe->isShowing()) safe->grabKeyboardFocus(); });
+}
+
+bool MainView::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    return oscillator != nullptr && files.size() == 1 && juce::File (files[0]).hasFileExtension ("mid;midi");
+}
+
+void MainView::filesDropped (const juce::StringArray& files, int, int)    { oscillator->openMidiFile (juce::File (files[0])); }
+
 void MainView::setLab (bool shouldBeLab)
 {
+    if (! shouldBeLab) closeGuide();
     lab = shouldBeLab;
     state.state.setProperty (labProperty, lab, nullptr);
     refreshTexts();
@@ -163,18 +240,19 @@ void MainView::updateDesign()
     {
         shownModel = s.model;
         auto& k = feedbackKnob.slider;
-        k.setEnabled (canSelfOscillate (model));
-        k.setRange (0.0, juce::jmax (1.0, maxFeedback (model)));
-        k.setDoubleClickReturnValue (canSelfOscillate (model), 0.0);
-        k.textFromValueFunction = [on = canSelfOscillate (model)] (double v) { return on ? juce::String (v, 2) : utf8 ("–"); };
+        k.setEnabled (hasLoopGain (model));
+        k.setRange (0.0, hasLoopGain (model) ? maxFeedback (model) : 1.0);
+        k.setDoubleClickReturnValue (hasLoopGain (model), 0.0);
+        k.textFromValueFunction = [on = hasLoopGain (model)] (double v) { return on ? juce::String (v, 2) : utf8 ("–"); };
         k.updateText();
         feedbackKnob.repaint();
+        refreshModelSwitch();
+        if (guide.isVisible() && guide.getModel() != model) guide.show (model);
     }
 
     if (! feedbackKnob.slider.isMouseButtonDown())
         feedbackKnob.slider.setValue (design.feedback, juce::dontSendNotification);
 
-    modelSwitch.setSelected (s.model);
     shapeSwitch.setSelected (s.lfoShape);
     response.setDesign (design, live, moving);
 
@@ -193,9 +271,29 @@ void MainView::timerCallback()
 {
     attachRate();
     updateDesign();
+    scope.update();
 
     if (lab && ++tick % 3 == 0)    // ten times a second is plenty for something that jitters by nature
         plane.setInputPoles (processor.inputPoles());
+}
+
+void MainView::refreshModelSwitch()
+{
+    const auto current = (Model) FilterSettings::read (state).model;
+    juce::StringArray names;
+    auto selected = (int) std::size (mainModels);
+
+    for (int i = 0; i < (int) std::size (mainModels); ++i)
+    {
+        names.add (language (infoFor (mainModels[i]).nameKo, infoFor (mainModels[i]).nameEn));
+        if (mainModels[i] == current) selected = i;
+    }
+
+    const auto other = selected == (int) std::size (mainModels);
+    names.add (other ? "Other : " + language (infoFor (current).nameKo, infoFor (current).nameEn) : juce::String ("Other"));
+    modelSwitch.setItems (names);
+    modelSwitch.setSelected (selected);
+    others.setSelected (current);
 }
 
 void MainView::refreshTexts()
@@ -204,7 +302,8 @@ void MainView::refreshTexts()
     modeSwitch.setSelected (lab ? 1 : 0);
     modeSwitch.setTooltip (language ("Pro는 실무용, Lab은 극점과 수식을 보며 배우는 화면이에요.", "Pro is for making music, Lab shows the poles and equations."));
     languageSwitch.setSelected (language.korean ? 0 : 1);
-    modelSwitch.setItems ({ language ("로우패스", "Lowpass"), language ("하이패스", "Highpass"), "K35", language ("무그 래더", "Moog ladder") });
+    refreshModelSwitch();
+    helpButton.setTooltip (language ("지금 고른 필터가 어떻게 생겼는지 Lab에서 움직이는 그림으로 보여 줘요.", "Shows in the Lab, with moving pictures, how the chosen filter works."));
     shapeSwitch.setItems ({ language ("사인", "Sine"), language ("삼각", "Tri"), language ("톱니", "Saw"), language ("사각", "Sqr") });
     syncButton.setButtonText (language ("템포 맞춤", "Tempo sync"));
     syncButton.setTooltip (language ("켜면 DAW 템포에 맞춰 움직여요. 4 bar는 4마디에 한 번이에요.", "Follows the DAW tempo. 4 bar means one sweep every 4 bars."));
@@ -214,8 +313,8 @@ void MainView::refreshTexts()
     zetaKnob.setText (utf8 ("ζ"), language ("감쇠비 (작을수록 울림)", "Damping (low = ring)"),
                       language ("얼마나 울릴지 정해요. s평면에서 극점의 각도이고, 레조넌스 Q = 1/(2ζ)예요.", "How much it rings: the angle of the poles. Resonance Q = 1/(2 zeta)."));
     feedbackKnob.setText ("K", language ("루프 이득", "Loop gain"),
-                          language ("무그·K35의 되먹임 양이에요. 돌리면 극점이 점선(근궤적)을 따라 움직이고 ζ와 ωn이 함께 바뀌어요.",
-                                    "Feedback of the Moog and K35 loops. The poles follow the dashed root locus, so zeta and wn change with it."));
+                          language ("되먹임이 있는 필터(Other)의 되먹임 양이에요. 돌리면 극점이 점선(근궤적)을 따라 움직이고 ζ와 ωn이 함께 바뀌어요.",
+                                    "Feedback of the filters that have a loop. The poles follow the dashed root locus, so zeta and wn change with it."));
     driveKnob.setText ("Drive", language ("배음 두껍게", "Harmonics"), language ("포화시켜 배음을 더해요.", "Saturates to add harmonics."));
     rateKnob.setText ("Rate", language ("LFO 주기", "LFO speed"), language ("한 번 울렁이는 데 걸리는 시간이에요.", "How long one sweep takes."));
     depthKnob.setText ("Depth", language ("LFO 깊이", "LFO amount"), language ("ωn이 위아래로 움직이는 폭이에요. 1 oct는 두 배까지예요.", "How far wn moves up and down, in octaves."));
@@ -227,11 +326,13 @@ void MainView::refreshTexts()
     storeButton.setButtonText (language ("지금 위치를 B로", "Store as B"));
     storeButton.setTooltip (language ("지금 ωn과 ζ를 B에 저장해요. 그다음 노브로 A를 옮기고 Morph를 돌려 보세요.", "Stores the current wn and zeta as B. Then move A with the knobs and turn Morph."));
     swapButton.setButtonText (language ("A와 B 바꾸기", "Swap A and B"));
-    splitKnob.setText (language ("울림 / 어택", "Body / Attack"), {}, language ("관측기가 예측한 부분(울림, 왼쪽)과 예측하지 못한 잔차(어택·잡음, 오른쪽)의 비율이에요. 가운데는 원음 그대로예요.",
-                                                                          "Balance between what the observer predicts (body, left) and the residual it cannot (attack and noise, right). The centre is the untouched input."));
-    trackingKnob.setText (language ("추적 L", "Tracking L"), {}, language ("관측기 이득 L이에요. 높을수록 예측이 소리에 빨리 붙어서 잔차에 어택만 남고, 낮추면 울림도 섞여요.",
-                                                                        "Observer gain L. High follows the sound quickly and leaves only the attack in the residual, low lets the body leak in."));
+    splitKnob.setText (language ("울림 / 어택", "Body / Attack"), {}, language ("왼쪽 : 음이 부드럽게 부풀어요. 오른쪽 : 음의 시작만 남아 톡톡 끊겨요. 가운데는 원음이에요. 음이 새로 시작할 때 들리는 기능이라 계속 이어지는 소리에는 왼쪽이 티가 나지 않아요.",
+                                                                          "Left: notes swell softly. Right: only their start remains, short and plucky. Centre: untouched. It works on note starts, so a steady tone does not change toward the left."));
+    trackingKnob.setText (language ("추적 L", "Tracking L"), {}, language ("관측기 이득 L이에요. 높으면 예측이 금방 따라잡아 어택이 짧고, 낮으면 천천히 따라잡아 어택이 길어요.",
+                                                                        "Observer gain L. High: the prediction catches up quickly and the attack is short. Low: it takes its time and the attack is long."));
 
+    guide.refreshTexts();
+    others.repaint();
     ai.refreshTexts();
     aiSettings.refresh();
     if (oscillator != nullptr) oscillator->refreshTexts();
@@ -246,21 +347,15 @@ void MainView::paintEquation (juce::Graphics& g, juce::Rectangle<int> area) cons
     const auto& d = design;
     const auto number = [] (double v) { return std::abs (v) < 10.0 ? juce::String (v, 2) : juce::String (juce::roundToInt (v)); };
 
-    juce::String formula, meaning;
-
-    switch (d.model)
-    {
-        case Model::lowpass:   formula = utf8 ("H(s) = ωn² / (s² + 2ζωn·s + ωn²)"); break;
-        case Model::highpass:  formula = utf8 ("H(s) = s² / (s² + 2ζωn·s + ωn²)"); break;
-        case Model::k35:       formula = utf8 ("H(s) = ωn² / (s² + (2 − K)ωn·s + ωn²),   ζ = 1 − K/2"); break;
-        case Model::moog:      formula = utf8 ("H(s) = 1 / ((1 + s/ωc)⁴ + K),   K = 4") + language ("에서 극점이 허수축에 닿아요", " puts poles on the imaginary axis"); break;
-    }
+    const auto formula = utf8 (infoFor (d.model).formula);
+    juce::String meaning;
 
     const auto poles = d.poles();
     juce::String values;
     values << utf8 ("ζ = ") << juce::String (d.zeta, 3) << utf8 ("    ωn = 2π × ") << number (d.wnHz) << " Hz";
-    if (canSelfOscillate (d.model)) values << "    K = " << juce::String (d.feedback, 2);
-    if (d.model == Model::moog) values << utf8 ("    ωc = 2π × ") << number (d.wcHz()) << " Hz";
+    if (hasLoopGain (d.model)) values << "    K = " << juce::String (d.feedback, 2);
+    if (d.model == Model::comb) values << "    T = " << juce::String (1000.0 / d.wcHz(), 2) << " ms";
+    if (d.isLadder()) values << utf8 ("    ωc = 2π × ") << number (d.wcHz()) << " Hz";
     values << language ("    극점 s = 2π × (", "    poles s = 2π × (");
     if (std::abs (poles[0].imag()) > 1.0e-6) values << number (poles[0].real()) << utf8 (" ± j") << number (std::abs (poles[0].imag())) << ")";
     else values << number (poles[0].real()) << ", " << number (poles[1].real()) << ")";
@@ -306,7 +401,7 @@ void MainView::paint (juce::Graphics& g)
     const auto section = [&] (juce::Rectangle<int> area, const juce::String& title, const juce::String& hint)
     {
         drawCard (g, area.toFloat());
-        auto text = area.reduced (14, 10).removeFromLeft (150);
+        auto text = area.reduced (14, 10).removeFromLeft (142);
         g.setColour (colour::ink);
         g.setFont (font (14.0f, true));
         g.drawText (title, text.removeFromTop (18), juce::Justification::left);
@@ -315,8 +410,8 @@ void MainView::paint (juce::Graphics& g)
         g.drawFittedText (hint, text, juce::Justification::topLeft, 3, 0.9f);
     };
 
-    section (morphArea, "Morph", language ("극점을 A(노브)에서 B(저장)로 옮겨요", "Moves the poles from A (knobs) to B (stored)"));
-    section (residualArea, "Residual", language ("관측기로 소리를 울림과 어택으로 나눠요", "An observer splits the sound into body and attack"));
+    section (morphArea, "Morph", language ("극점을 노브(A)에서\n저장한 곳(B)으로 옮겨요", "Moves the poles from A (knobs) to B (stored)"));
+    section (residualArea, "Residual", language ("관측기가 크기를 예측해요. 맞힌 만큼 울림, 빗나간 만큼 어택", "An observer predicts the loudness: right is body, wrong is attack"));
 
     if (lab)
         paintEquation (g, equationArea);
@@ -332,7 +427,7 @@ void MainView::resized()
 
     if (oscillator != nullptr)
     {
-        oscillator->setBounds (area.removeFromBottom (oscillatorHeight));
+        oscillator->setBounds (area.removeFromBottom (OscillatorPanel::height));
         area.removeFromBottom (10);
     }
 
@@ -351,13 +446,19 @@ void MainView::resized()
     swapButton.setBounds (m.removeFromTop (28));
     auto r = residualArea.reduced (10, 5).withTrimmedLeft (154);
     trackingKnob.setBounds (r.removeFromRight (90));
-    splitKnob.setBounds (r.removeFromRight (110));
+    splitKnob.setBounds (r.removeFromRight (96));
+    scope.setBounds (r.reduced (2, 4));
 
     auto knobs = area.removeFromBottom (134).reduced (8);
     area.removeFromBottom (10);
 
-    modelSwitch.setBounds (area.removeFromTop (32));
+    auto models = area.removeFromTop (32);
+    helpButton.setBounds (models.removeFromRight (36));
+    models.removeFromRight (8);
+    modelSwitch.setBounds (models);
     area.removeFromTop (8);
+    others.setBounds (area.withHeight (128));
+    guide.setBounds (area);
 
     // Knob row. K only exists in the Lab.
     feedbackKnob.setVisible (lab);

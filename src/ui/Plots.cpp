@@ -53,19 +53,7 @@ float FrequencyPlot::yFor (double value) const
 
 double FrequencyPlot::valueAt (const FilterDesign& d, double hz) const
 {
-    if (kind == Kind::magnitude)
-        return d.magnitudeDb (hz);
-
-    // Sum of the angles seen from every pole and zero: continuous, no wrapping.
-    const Complex s (0.0, hz);
-    const auto poles = d.poles();
-    auto phase = 90.0 * d.numZeros();
-
-    for (int i = 0; i < d.numPoles(); ++i)
-        phase -= std::atan2 (hz - poles[(size_t) i].imag(), std::abs (poles[(size_t) i].real()))
-                 * (poles[(size_t) i].real() > 0.0 ? -1.0 : 1.0) * 180.0 / pi;
-
-    return phase;
+    return kind == Kind::magnitude ? d.magnitudeDb (hz) : d.phaseDegrees (hz);
 }
 
 juce::Path FrequencyPlot::curve (const FilterDesign& d) const
@@ -130,6 +118,15 @@ void FrequencyPlot::paint (juce::Graphics& g)
         g.strokePath (curve (live), juce::PathStrokeType (1.6f));
     }
 
+    if (reference && design.model != Model::lowpass)
+    {
+        const float dashes[] { 4.0f, 4.0f };
+        juce::Path dashed;
+        juce::PathStrokeType (1.4f).createDashedStroke (dashed, curve (FilterDesign::make (Model::lowpass, design.wnHz, design.zeta)), dashes, 2);
+        g.setColour (colour::muted.withAlpha (0.8f));
+        g.fillPath (dashed);
+    }
+
     const auto main = curve (design);
 
     if (kind == Kind::magnitude)
@@ -145,6 +142,13 @@ void FrequencyPlot::paint (juce::Graphics& g)
     g.setColour (colour::accent);
     g.strokePath (main, juce::PathStrokeType (2.0f));
     g.restoreState();
+
+    if (reference && design.model != Model::lowpass)
+    {
+        g.setColour (colour::muted);
+        g.setFont (font (10.5f));
+        g.drawText (language ("점선 : 같은 ωn·ζ의 로우패스", "Dashed : lowpass, same wn and zeta"), getLocalBounds().reduced (10, 6).removeFromTop (14), juce::Justification::right);
+    }
 
     if (kind == Kind::magnitude && onDrag != nullptr)
     {

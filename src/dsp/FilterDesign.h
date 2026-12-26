@@ -12,14 +12,17 @@
 // Every model is controlled by the same two numbers, the natural frequency wn and damping ratio zeta
 // of its *dominant* pole pair:   s = wn * (-zeta +/- j*sqrt(1 - zeta^2))
 //
-//   LP / HP : 2 poles,  s^2 + 2*zeta*wn*s + wn^2
-//   K35     : 2 poles,  s^2 + (2 - K)*wn*s + wn^2          ->  zeta = 1 - K/2
-//   Moog    : 4 poles,  (1 + s/wc)^4 + k = 0               ->  s = wc * (-1 + k^(1/4) * e^(j*(pi/4 + n*pi/2)))
+//   LP / HP / BP / Notch : 2 poles,  s^2 + 2*zeta*wn*s + wn^2      (they differ only in their zeros)
+//   K35 LP / HP          : 2 poles,  s^2 + (2 - K)*wn*s + wn^2     ->  zeta = 1 - K/2
+//   Moog                 : 4 poles,  (1 + s/wc)^4 + K = 0          ->  s = wc * (-1 + K^(1/4) * e^(j*(pi/4 + n*pi/2)))
+//   Diode ladder         : 4 poles,  x^4 + a3*x^3 + a2*x^2 + a1*x + 1 + K = 0,  x = s/wc
+//   Comb                 : 1 - K*e^(-s*T) = 0                      ->  s = (ln K + j*2*pi*n) / T,  infinitely many
 namespace cef
 {
 
-enum class Model { lowpass = 0, highpass, k35, moog };
-constexpr int numModels = 4;
+// Saved projects store these numbers, so new models go to the end.
+enum class Model { lowpass = 0, highpass, k35, moog, bandpass, notch, diode, k35Highpass, comb };
+constexpr int numModels = 9;
 
 using Complex = std::complex<double>;
 constexpr double pi = 3.14159265358979323846;
@@ -33,17 +36,45 @@ constexpr double maxZeta = 2.0;
 // saturator, so slightly beyond the imaginary axis they settle into a bounded self-oscillation instead.
 constexpr double linearZetaLimit = 0.02;
 
-inline bool canSelfOscillate (Model m)  { return m == Model::k35 || m == Model::moog; }
+inline bool isK35 (Model m)             { return m == Model::k35 || m == Model::k35Highpass; }
+inline bool canSelfOscillate (Model m)  { return isK35 (m) || m == Model::moog || m == Model::diode; }
+inline bool hasLoopGain (Model m)       { return canSelfOscillate (m) || m == Model::comb; }
 inline double lowestZeta (Model m)      { return canSelfOscillate (m) ? minZeta : linearZetaLimit; }
-inline double highestZeta (Model m)     { return canSelfOscillate (m) ? 1.0 : maxZeta; }
+inline double highestZeta (Model m)     { return canSelfOscillate (m) ? 1.0 : m == Model::comb ? 0.3 : maxZeta; }
+
+// Diode ladder as in the TB-303, whose first capacitor is half as large as the other three. Every stage
+// loads its neighbours, which is where these coefficients come from. It starts to oscillate at K = 17.
+namespace diode
+{
+    inline const double a3 = std::pow (2.0, 2.75), a2 = 10.0 * std::sqrt (2.0), a1 = std::pow (2.0, 3.25);
+
+    // Distance of the dominant pole from the origin, |x|, for a wanted zeta. With x = rho * e^(j*phi) the
+    // imaginary part of the polynomial must vanish; sin(n*phi)/sin(phi) are Chebyshev polynomials of -zeta.
+    inline double rho (double zeta)
+    {
+        const auto c = -zeta;
+        const auto u1 = 2.0 * c, u2 = 4.0 * c * c - 1.0, u3 = 8.0 * c * c * c - 4.0 * c;
+        auto low = 0.0, high = 1.45;
+
+        for (int i = 0; i < 48; ++i)
+        {
+            const auto middle = 0.5 * (low + high);
+            (((u3 * middle + a3 * u2) * middle + a2 * u1) * middle + a1 > 0.0 ? low : high) = middle;
+        }
+
+        return 0.5 * (low + high);
+    }
+
+    inline Complex polynomial (Complex x)    { return (((x + a3) * x + a2) * x + a1) * x + 1.0; }
+}
 
 struct FilterDesign
 {
     Model model = Model::lowpass;
     double wnHz = 1000.0;
     double zeta = 0.7;       // after limiting to what the model can do
-    double feedback = 0.0;   // K for K35, k for Moog, 0 otherwise
-    double wcRatio = 1.0;    // Moog: stage cutoff wc divided by wn, 1 otherwise
+    double feedback = 0.0;   // loop gain K, 0 for models without a loop
+    double wcRatio = 1.0;    // ladders: stage cutoff wc divided by wn. Comb: (1/T) divided by wn
 
     static FilterDesign make (Model model, double wnHz, double zeta)
     {
@@ -52,7 +83,7 @@ struct FilterDesign
         d.wnHz = std::clamp (wnHz, minFrequency, maxFrequency);
         d.zeta = std::clamp (zeta, lowestZeta (model), highestZeta (model));
 
-        if (model == Model::k35)
+        if (isK35 (model))
         {
             d.feedback = 2.0 - 2.0 * d.zeta;
         }
@@ -65,34 +96,82 @@ struct FilterDesign
             d.feedback = 4.0 * r * r * r * r;
             d.wcRatio = 1.0 / std::sqrt ((1.0 - r) * (1.0 - r) + r * r);
         }
+        else if (model == Model::diode)
+        {
+            const auto rho = diode::rho (d.zeta);
+            const Complex x (-rho * d.zeta, rho * std::sqrt (std::max (0.0, 1.0 - d.zeta * d.zeta)));
+            d.feedback = std::max (0.0, -diode::polynomial (x).real());
+            d.wcRatio = 1.0 / rho;
+        }
+        else if (model == Model::comb)
+        {
+            // Poles at (ln K + j*2*pi*n)/T. The pair n = +/-1 has to land on wn*(-zeta +/- j*root).
+            const auto root = std::sqrt (1.0 - d.zeta * d.zeta);
+            d.feedback = std::exp (-2.0 * pi * d.zeta / root);
+            d.wcRatio = root;
+        }
 
         return d;
     }
 
     double wcHz() const     { return wnHz * wcRatio; }
-    int numPoles() const    { return model == Model::moog ? 4 : 2; }
-    int numZeros() const    { return model == Model::highpass ? 2 : 0; }   // both at s = 0
+    bool isLadder() const   { return model == Model::moog || model == Model::diode; }
 
-    // Poles in Hz (divide-by-2*pi units). Index 0 and 1 are always the dominant pair.
-    std::array<Complex, 4> poles() const
+    // Poles in Hz (divide-by-2*pi units). Index 0 and 1 are always the dominant pair. The comb has
+    // infinitely many, of which the first few are returned.
+    std::vector<Complex> poles() const
     {
-        std::array<Complex, 4> p {};
-
         if (model == Model::moog)
         {
             const auto radius = std::pow (feedback, 0.25);
-            const double angles[] { pi / 4.0, -pi / 4.0, 3.0 * pi / 4.0, -3.0 * pi / 4.0 };
-
-            for (size_t i = 0; i < 4; ++i)
-                p[i] = wcHz() * (-1.0 + std::polar (radius, angles[i]));
-
+            std::vector<Complex> p;
+            for (auto angle : { pi / 4.0, -pi / 4.0, 3.0 * pi / 4.0, -3.0 * pi / 4.0 })
+                p.push_back (wcHz() * (-1.0 + std::polar (radius, angle)));
             return p;
         }
 
         const auto disc = std::sqrt (Complex (zeta * zeta - 1.0, 0.0));
-        p[0] = wnHz * (-zeta + disc);
-        p[1] = wnHz * (-zeta - disc);
+        std::vector<Complex> p { wnHz * (-zeta + disc), wnHz * (-zeta - disc) };
+
+        if (model == Model::diode)
+        {
+            // Divide the dominant pair out of the quartic; a quadratic with the other two remains.
+            const auto rho = 1.0 / wcRatio;
+            const auto half = 0.5 * (diode::a3 - 2.0 * zeta * rho);
+            const auto rest = std::sqrt (Complex (half * half - (1.0 + feedback) / (rho * rho), 0.0));
+            p.push_back (wcHz() * (-half + rest));
+            p.push_back (wcHz() * (-half - rest));
+        }
+        else if (model == Model::comb)
+        {
+            const auto real = -zeta * wnHz;
+            p.push_back ({ real, 0.0 });
+            for (int n = 2; n <= 9; ++n)
+            {
+                p.push_back ({ real, n * wcHz() });
+                p.push_back ({ real, -n * wcHz() });
+            }
+        }
+
         return p;
+    }
+
+    std::vector<Complex> zeros() const
+    {
+        switch (model)
+        {
+            case Model::highpass:
+            case Model::k35Highpass:  return { 0.0, 0.0 };
+            case Model::bandpass:     return { 0.0 };
+            case Model::notch:        return { Complex (0.0, wnHz), Complex (0.0, -wnHz) };
+            case Model::lowpass:
+            case Model::k35:
+            case Model::moog:
+            case Model::diode:
+            case Model::comb:  return {};
+        }
+
+        return {};
     }
 
     // H(s) with s given in Hz units, i.e. s = j*f on the frequency axis.
@@ -105,9 +184,41 @@ struct FilterDesign
             return 1.0 / (squared * squared + feedback);
         }
 
+        if (model == Model::diode)
+            return (1.0 + 0.5 * feedback) / (diode::polynomial (s / wcHz()) + feedback);
+
+        if (model == Model::comb)
+            return 1.0 / (1.0 - feedback * std::exp (-2.0 * pi * s / wcHz()));
+
         const auto x = s / wnHz;
         const auto denominator = x * x + 2.0 * zeta * x + 1.0;
-        return (model == Model::highpass ? x * x : Complex (1.0)) / denominator;
+
+        switch (model)
+        {
+            case Model::highpass:
+            case Model::k35Highpass:  return x * x / denominator;
+            case Model::bandpass:     return 2.0 * zeta * x / denominator;
+            case Model::notch:        return (x * x + 1.0) / denominator;
+            case Model::lowpass:
+            case Model::k35:
+            case Model::moog:
+            case Model::diode:
+            case Model::comb:  return 1.0 / denominator;
+        }
+
+        return 1.0;
+    }
+
+    // Sum of the angles seen from every pole and zero: continuous, no wrapping.
+    double phaseDegrees (double hz) const
+    {
+        if (model == Model::comb)
+            return std::arg (transfer ({ 0.0, hz })) * 180.0 / pi;
+
+        auto phase = 0.0;
+        for (const auto& z : zeros()) phase += hz >= z.imag() ? 90.0 : -90.0;
+        for (const auto& p : poles()) phase -= std::atan2 (hz - p.imag(), std::abs (p.real())) * (p.real() > 0.0 ? -1.0 : 1.0) * 180.0 / pi;
+        return phase;
     }
 
     double magnitudeDb (double hz) const
@@ -119,6 +230,17 @@ struct FilterDesign
     std::vector<double> stepResponse (double seconds, int numPoints) const
     {
         std::vector<double> out ((size_t) numPoints);
+
+        if (model == Model::comb)    // an echo every T, each K times the one before
+        {
+            for (size_t i = 0; i < out.size(); ++i)
+            {
+                const auto echoes = std::floor (seconds * (double) i / std::max (1, numPoints - 1) * wcHz() + 1.0e-9);
+                out[i] = (1.0 - std::pow (feedback, echoes + 1.0)) / (1.0 - feedback);
+            }
+            return out;
+        }
+
         std::array<double, 4> x {};
 
         const auto wn = 2.0 * pi * wnHz;
@@ -134,6 +256,14 @@ struct FilterDesign
                 for (size_t i = 1; i < 4; ++i)
                     d[i] = wc * (v[i - 1] - v[i]);
             }
+            else if (model == Model::diode)
+            {
+                const auto w = wc * std::pow (2.0, -0.25);
+                d[0] = 2.0 * w * (1.0 - feedback * v[3] - (v[0] - v[1]));
+                d[1] = w * (v[0] - 2.0 * v[1] + v[2]);
+                d[2] = w * (v[1] - 2.0 * v[2] + v[3]);
+                d[3] = w * (v[2] - 2.0 * v[3]);
+            }
             else
             {
                 d[0] = wn * v[1];
@@ -145,13 +275,24 @@ struct FilterDesign
 
         const auto output = [&]
         {
-            if (model == Model::moog)      return x[3];
-            if (model == Model::highpass)  return 1.0 - x[0] - 2.0 * zeta * x[1];
+            switch (model)
+            {
+                case Model::moog:         return x[3];
+                case Model::diode:        return (1.0 + 0.5 * feedback) * x[3];
+                case Model::highpass:
+                case Model::k35Highpass:  return 1.0 - x[0] - 2.0 * zeta * x[1];
+                case Model::bandpass:     return 2.0 * zeta * x[1];
+                case Model::notch:        return 1.0 - 2.0 * zeta * x[1];
+                case Model::lowpass:
+                case Model::k35:
+                case Model::comb:  return x[0];
+            }
+
             return x[0];
         };
 
         const auto pointTime = seconds / std::max (1, numPoints - 1);
-        const auto substeps = std::max (1, (int) std::ceil (pointTime * std::max (wn * 2.0, wc * 2.0) / 0.2));
+        const auto substeps = std::max (1, (int) std::ceil (pointTime * std::max (wn * 2.0, wc * (model == Model::diode ? 6.0 : 2.0)) / 0.2));
         const auto dt = pointTime / substeps;
 
         for (auto& y : out)
@@ -181,16 +322,37 @@ struct FilterDesign
     }
 };
 
-inline double maxFeedback (Model m)    { return canSelfOscillate (m) ? FilterDesign::make (m, 1000.0, minZeta).feedback : 0.0; }
+inline double maxFeedback (Model m)    { return FilterDesign::make (m, 1000.0, lowestZeta (m)).feedback; }
 
 // Loop gain K -> (wn, zeta) with the stage cutoff wc held still, which is exactly how poles travel along
-// the root locus. For K35 wc equals wn, for the ladder wn grows or shrinks with K.
+// the root locus. For K35 wc equals wn, for the ladders wn grows or shrinks with K. The comb holds its delay.
 struct PolePlacement { double wnHz, zeta; };
 
 inline PolePlacement placementFromFeedback (Model model, double wcHz, double feedback)
 {
-    if (model == Model::k35)
+    if (isK35 (model))
         return { wcHz, std::clamp (1.0 - 0.5 * feedback, minZeta, 1.0) };
+
+    if (model == Model::comb)
+    {
+        const auto t = -std::log (std::clamp (feedback, 1.0e-6, 0.999)) / (2.0 * pi);
+        const auto zeta = std::clamp (t / std::hypot (1.0, t), lowestZeta (model), highestZeta (model));
+        return { std::clamp (wcHz / std::sqrt (1.0 - zeta * zeta), minFrequency, maxFrequency), zeta };
+    }
+
+    if (model == Model::diode)    // K falls steadily as zeta rises
+    {
+        auto low = minZeta, high = 1.0;
+
+        for (int i = 0; i < 40; ++i)
+        {
+            const auto middle = 0.5 * (low + high);
+            (FilterDesign::make (model, 1000.0, middle).feedback > feedback ? low : high) = middle;
+        }
+
+        const auto zeta = 0.5 * (low + high);
+        return { std::clamp (wcHz * diode::rho (zeta), minFrequency, maxFrequency), zeta };
+    }
 
     const auto r = std::pow (std::max (0.0, feedback) / 4.0, 0.25);
     const auto distance = std::hypot (1.0 - r, r);
@@ -208,7 +370,7 @@ inline PolePlacement placementFromPole (Complex poleHz, Model model, double curr
         if (highestZeta (model) > 1.0)
             return { currentWnHz, std::clamp (0.5 * (a / currentWnHz + currentWnHz / a), 1.0, highestZeta (model)) };
 
-        return { std::clamp (a, minFrequency, maxFrequency), 1.0 };
+        return { std::clamp (a, minFrequency, maxFrequency), highestZeta (model) };
     }
 
     const auto radius = std::max (1.0e-9, std::abs (poleHz));

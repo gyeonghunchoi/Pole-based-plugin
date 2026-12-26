@@ -12,13 +12,14 @@ namespace cef
 struct Coefficients
 {
     double g = 0.0;          // integrator gain
-    double damping = 1.0;    // 2 * zeta, LP / HP
-    double feedback = 0.0;   // K35, Moog
+    double damping = 1.0;    // 2 * zeta, the linear models
+    double feedback = 0.0;   // loop gain K
+    double delay = 1.0;      // comb, in samples
 
     static Coefficients from (const FilterDesign& d, double sampleRate)
     {
         const auto hz = std::min (d.wnHz, 0.49 * sampleRate);
-        return { std::tan (pi * hz / sampleRate) * d.wcRatio, 2.0 * d.zeta, d.feedback };
+        return { std::tan (pi * hz / sampleRate) * d.wcRatio, 2.0 * d.zeta, d.feedback, sampleRate / d.wcHz() };
     }
 };
 
@@ -26,16 +27,35 @@ struct Coefficients
 class FilterCore
 {
 public:
-    void reset()    { s = {}; y = {}; }
+    // Only the comb needs this: room for its longest delay.
+    void prepare (double sampleRate)
+    {
+        size_t size = 16;
+        while ((double) size < sampleRate / minFrequency * 1.1 + 8.0) size *= 2;
+        line.assign (size, 0.0);
+        reset();
+    }
+
+    void reset()
+    {
+        s = {};
+        y = {};
+        std::fill (line.begin(), line.end(), 0.0);
+    }
 
     double process (Model model, const Coefficients& c, double x)
     {
         switch (model)
         {
-            case Model::lowpass:   return processLinear (c, x, false);
-            case Model::highpass:  return processLinear (c, x, true);
-            case Model::k35:       return processK35 (c, x);
-            case Model::moog:      return processMoog (c, x);
+            case Model::lowpass:
+            case Model::highpass:
+            case Model::bandpass:
+            case Model::notch:        return processLinear (c, x, model);
+            case Model::k35:          return processK35 (c, x, false);
+            case Model::k35Highpass:  return processK35 (c, x, true);
+            case Model::moog:         return processMoog (c, x);
+            case Model::diode:        return processDiode (c, x);
+            case Model::comb:         return processComb (c, x);
         }
 
         return x;
@@ -43,7 +63,7 @@ public:
 
 private:
     // State-variable form: two integrators with damping feedback. Purely linear.
-    double processLinear (const Coefficients& c, double x, bool highpass)
+    double processLinear (const Coefficients& c, double x, Model model)
     {
         const auto hp = (x - (c.damping + c.g) * s[0] - s[1]) / (1.0 + c.g * (c.damping + c.g));
         const auto v1 = c.g * hp;
@@ -52,16 +72,48 @@ private:
         const auto lp = v2 + s[1];
         s[0] = bp + v1;
         s[1] = lp + v2;
-        return highpass ? hp : lp;
+
+        switch (model)
+        {
+            case Model::highpass:  return hp;
+            case Model::bandpass:  return c.damping * bp;
+            case Model::notch:     return hp + lp;
+            case Model::lowpass:
+            case Model::k35:
+            case Model::moog:
+            case Model::diode:
+            case Model::k35Highpass:
+            case Model::comb:  return lp;
+        }
+
+        return lp;
+    }
+
+    // y(t) = x(t) + K * y(t - T), reading between samples with a third-order polynomial.
+    double processComb (const Coefficients& c, double x)
+    {
+        const auto mask = line.size() - 1;
+        const auto delay = std::clamp (c.delay, 2.0, (double) line.size() - 4.0);
+        const auto whole = (size_t) delay;
+        const auto f = delay - (double) whole;
+        const auto at = [&] (size_t back) { return line[(position - back) & mask]; };
+        const auto a = at (whole - 1), b = at (whole), d = at (whole + 1), e = at (whole + 2);
+        const auto delayed = -f * (f - 1.0) * (f - 2.0) / 6.0 * a + (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0 * b
+                             - (f + 1.0) * f * (f - 2.0) / 2.0 * d + (f + 1.0) * f * (f - 1.0) / 6.0 * e;
+        const auto out = x + c.feedback * delayed;
+        line[position & mask] = out;
+        ++position;
+        return out;
     }
 
     // Two one-pole lowpasses; the difference y1 - y2 (a bandpass) is fed back into a saturating sum:
     //   w = x + K * (y1 - y2),   first stage input = tanh (w)
-    double processK35 (const Coefficients& c, double x)
+    // The highpass is the same loop around two one-pole highpasses.
+    double processK35 (const Coefficients& c, double x, bool highpass)
     {
         const auto G = c.g / (1.0 + c.g);
         const auto a = c.feedback * G * (1.0 - G);
-        const auto known = x + c.feedback * ((1.0 - G) * s[0] - s[1]) / (1.0 + c.g);
+        const auto known = x + c.feedback * (highpass ? s[1] - G * s[0] : (1.0 - G) * s[0] - s[1]) / (1.0 + c.g);
 
         // The slope is at least 1 - K/4 > 0, so there is exactly one solution and Newton finds it quickly.
         auto w = y[0];
@@ -76,12 +128,13 @@ private:
 
         y[0] = w;
         const auto v1 = (std::tanh (w) - s[0]) * G;
-        const auto y1 = v1 + s[0];
-        s[0] = y1 + v1;
+        const auto low1 = v1 + s[0];
+        s[0] = low1 + v1;
+        const auto y1 = highpass ? std::tanh (w) - low1 : low1;
         const auto v2 = (y1 - s[1]) * G;
-        const auto y2 = v2 + s[1];
-        s[1] = y2 + v2;
-        return y2;
+        const auto low2 = v2 + s[1];
+        s[1] = low2 + v2;
+        return highpass ? y1 - low2 : low2;
     }
 
     // Transistor ladder: dyi/dt = wc * (tanh (y(i-1)) - tanh (yi)), with y0 = x - k * y4.
@@ -145,7 +198,68 @@ private:
         return y[3];
     }
 
+    // Diode ladder: the current between two neighbours depends on the voltage between them,
+    //   v1' = 2w (tanh (x - K*v4) - f(v1 - v2)),  v2' = w (f(v1 - v2) - f(v2 - v3)), ...,  v4' = w (f(v3 - v4) - f(v4)),
+    // with f = tanh. The output is raised by 1 + K/2 so that the bass does not vanish at high resonance.
+    double processDiode (const Coefficients& c, double x)
+    {
+        const auto w = c.g * 0.84089641525371454;   // 2^(-1/4).
+        const auto k = c.feedback;
+
+        for (int iteration = 0; iteration < 16; ++iteration)
+        {
+            const auto t0 = std::tanh (x - k * y[3]);
+            std::array<double, 4> t {}, slope {};
+
+            for (size_t i = 0; i < 4; ++i)
+            {
+                t[i] = std::tanh (y[i] - (i < 3 ? y[i + 1] : 0.0));
+                slope[i] = 1.0 - t[i] * t[i];
+            }
+
+            // Tridiagonal Jacobian plus the feedback in the corner. Thomas algorithm, writing each step as
+            // dy_i = p_i + q_i * dy_4.
+            std::array<double, 4> upper {}, p {}, q {};
+
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const auto gain = i == 0 ? 2.0 * w : w;
+                const auto lower = i == 0 ? 0.0 : gain * slope[i - 1];
+                const auto residual = y[i] - s[i] - gain * ((i == 0 ? t0 : t[i - 1]) - t[i]);
+                const auto diagonal = 1.0 + gain * slope[i] + lower - (i == 0 ? 0.0 : lower * upper[i - 1]);
+                upper[i] = i < 3 ? gain * slope[i] / diagonal : 0.0;
+                p[i] = (-residual + (i == 0 ? 0.0 : lower * p[i - 1])) / diagonal;
+                q[i] = (i == 0 ? -gain * k * (1.0 - t0 * t0) : lower * q[i - 1]) / diagonal;
+            }
+
+            for (size_t i = 3; i-- > 0;)
+            {
+                p[i] += upper[i] * p[i + 1];
+                q[i] += upper[i] * q[i + 1];
+            }
+
+            const auto last = p[3] / (1.0 - q[3]);   // q[3] <= 0, never singular
+            auto largest = 0.0;
+
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const auto delta = std::clamp (i == 3 ? last : p[i] + q[i] * last, -2.0, 2.0);
+                y[i] += delta;
+                largest = std::max (largest, std::abs (delta));
+            }
+
+            if (largest < 1.0e-9) break;
+        }
+
+        for (size_t i = 0; i < 4; ++i)
+            s[i] = 2.0 * y[i] - s[i];
+
+        return (1.0 + 0.5 * k) * y[3];
+    }
+
     std::array<double, 4> s {}, y {};
+    std::vector<double> line = std::vector<double> (16, 0.0);
+    size_t position = 0;
 };
 
 enum class LfoShape { sine = 0, triangle, sawDown, square };
@@ -195,6 +309,7 @@ public:
         fastSmoothing = smooth (0.002);
         slowSmoothing = smooth (0.015);
         fadeStep = 1.0 / (0.005 * sampleRate);
+        for (auto& core : cores) core.prepare (sampleRate);
         reset();
     }
 
@@ -226,6 +341,7 @@ public:
             coefficients.g        += increment.g;
             coefficients.damping  += increment.damping;
             coefficients.feedback += increment.feedback;
+            coefficients.delay    += increment.delay;
 
             // Changing model: fade the wet signal out, swap with clean state, fade back in.
             if (activeModel != target.model)
@@ -238,7 +354,7 @@ public:
                     activeModel = target.model;
                     for (auto& core : cores) core.reset();
                     coefficients = Coefficients::from (currentDesign(), sampleRate);
-                    increment = { 0.0, 0.0, 0.0 };
+                    increment = { 0.0, 0.0, 0.0, 0.0 };
                     counter = 0;
                 }
             }
@@ -320,10 +436,11 @@ private:
         const auto next = Coefficients::from (currentDesign(), sampleRate);
         increment = { (next.g - coefficients.g) / controlInterval,
                       (next.damping - coefficients.damping) / controlInterval,
-                      (next.feedback - coefficients.feedback) / controlInterval };
+                      (next.feedback - coefficients.feedback) / controlInterval,
+                      (next.delay - coefficients.delay) / controlInterval };
     }
 
-    // K35 and Moog are driven into their own internal saturators. LP and HP are linear, so Drive shapes
+    // K35 and the ladders are driven into their own internal saturators. The others are linear, so Drive shapes
     // the signal in front of them; at 0 dB the shaper is exactly a straight wire.
     double applyDrive (double x) const
     {
@@ -343,7 +460,7 @@ private:
     double fastSmoothing = 1.0, slowSmoothing = 1.0, fadeStep = 1.0;
 
     std::array<FilterCore, 2> cores;
-    Coefficients coefficients, increment { 0.0, 0.0, 0.0 };
+    Coefficients coefficients, increment { 0.0, 0.0, 0.0, 0.0 };
     Model activeModel = Model::lowpass;
 
     double logWn = 10.0, zeta = 0.7, depth = 0.0, lfo = 0.0, lfoPhase = 0.0;

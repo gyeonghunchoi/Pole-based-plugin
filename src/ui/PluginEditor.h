@@ -2,6 +2,9 @@
 
 #include "../PluginProcessor.h"
 #include "AiPanel.h"
+#include "FilterGuide.h"
+#include "LevelScope.h"
+#include "ModelPicker.h"
 #include "OscillatorPanel.h"
 #include "Plots.h"
 #include "PolePlane.h"
@@ -10,22 +13,34 @@ namespace cef
 {
 
 // Everything is laid out at a fixed size and scaled as one piece to whatever the window is.
-class MainView final : public juce::Component, private juce::Timer
+class MainView final : public juce::Component, public juce::FileDragAndDropTarget, private juce::Timer
 {
 public:
     explicit MainView (CEFilterProcessor&);
     ~MainView() override;
 
-    static constexpr int width = 1000, pluginHeight = 814, oscillatorHeight = 100;
+    static constexpr int width = 1000, pluginHeight = 814;
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void mouseDown (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void parentHierarchyChanged() override;
+    bool isInterestedInFileDrag (const juce::StringArray&) override;
+    void filesDropped (const juce::StringArray&, int, int) override;
+
+    // Opens the guide of a filter in the Lab, as the "?" buttons do.
+    void showGuide (Model);
+    void showOthers (bool);
+    FilterGuide& getGuide()    { return guide; }
 
 private:
     void timerCallback() override;
     void refreshTexts();
     void setLab (bool);
-    void selectModel (int);
+    void selectModel (Model);
+    void closeGuide();
+    void refreshModelSwitch();
     void attachRate();
     void updateDesign();
     void paintEquation (juce::Graphics&, juce::Rectangle<int>) const;
@@ -44,8 +59,11 @@ private:
     FrequencyPlot response { language, FrequencyPlot::Kind::magnitude }, phase { language, FrequencyPlot::Kind::phase };
     StepPlot step { language };
     PolePlane plane { language };
+    LevelScope scope;
+    OtherModels others { language };
+    FilterGuide guide { language };
     Knob wnKnob, zetaKnob, feedbackKnob, driveKnob, rateKnob, depthKnob, mixKnob, outputKnob, morphKnob, splitKnob, trackingKnob;
-    juce::TextButton syncButton, storeButton, swapButton;
+    juce::TextButton syncButton, storeButton, swapButton, helpButton;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> syncAttachment;
     AiPanel ai { state, language };
     AiSettingsPanel aiSettings { language };
@@ -64,6 +82,7 @@ class CEFilterEditor final : public juce::AudioProcessorEditor
 public:
     explicit CEFilterEditor (CEFilterProcessor&);
     ~CEFilterEditor() override;
+    cef::MainView& getView()                   { return view; }
 
     void paint (juce::Graphics& g) override    { g.fillAll (cef::colour::background); }
     void resized() override;

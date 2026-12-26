@@ -5,12 +5,15 @@ namespace cef
 
 static constexpr double innerHz = 8.0, outerHz = 40000.0;
 
+// The comb needs room for a few of its many poles.
+static double spanFor (const FilterDesign& d)    { return d.wnHz * (d.model == Model::comb ? 6.5 : 1.8); }
+
 PolePlane::PolePlane (const Language& l) : language (l)
 {
     scaleButton.onClick = [this]
     {
         linear = ! linear;
-        linearSpan = design.wnHz * 1.8;
+        linearSpan = spanFor (design);
         repaint();
     };
     addAndMakeVisible (scaleButton);
@@ -19,7 +22,7 @@ PolePlane::PolePlane (const Language& l) : language (l)
 void PolePlane::setDesign (const FilterDesign& d, const FilterDesign& l, bool m)
 {
     const auto close = [] (double a, double b) { return std::abs (a - b) < 1.0e-4 * (1.0 + std::abs (a)); };
-    const auto span = d.wnHz * 1.8;
+    const auto span = spanFor (d);
     const auto rescale = linear && dragged < 0 && ! close (span, linearSpan);
 
     if (d.model == design.model && close (d.wnHz, design.wnHz) && close (d.zeta, design.zeta)
@@ -32,6 +35,13 @@ void PolePlane::setDesign (const FilterDesign& d, const FilterDesign& l, bool m)
     design = d;
     live = l;
     moving = m;
+    repaint();
+}
+
+void PolePlane::setLinear (bool shouldBeLinear)
+{
+    linear = shouldBeLinear;
+    linearSpan = spanFor (design);
     repaint();
 }
 
@@ -192,22 +202,40 @@ void PolePlane::paintGrid (juce::Graphics& g, juce::Rectangle<float> area) const
     g.drawText (utf8 ("jω"), juce::Rectangle<float> (o.x - 26.0f, area.getY() + 26.0f, 20.0f, 14.0f), juce::Justification::right);
 }
 
+// Where wn ends. Nothing above it can be heard, and 44.1 kHz audio cannot even hold it.
+void PolePlane::paintCeiling (juce::Graphics& g) const
+{
+    const auto o = origin();
+    const auto r = o.getDistanceFrom (toScreen ({ 0.0, maxFrequency }));
+    juce::Path ring, dashed;
+    ring.addEllipse (juce::Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (o));
+    const float dashes[] { 6.0f, 4.0f };
+    juce::PathStrokeType (touchingCeiling ? 3.0f : 1.4f).createDashedStroke (dashed, ring, dashes, 2);
+    g.setColour (colour::oscillation.darker (0.1f).withAlpha (touchingCeiling ? 1.0f : 0.65f));
+    g.fillPath (dashed);
+    g.setFont (font (10.0f, true));
+    g.setColour (colour::oscillation.darker (0.3f));
+    g.drawText (touchingCeiling ? language ("20k : 가청 한계에 닿았어요", "20k : at the limit of hearing") : language ("20k 가청 한계", "20k limit of hearing"),
+                juce::Rectangle<float> (160.0f, 12.0f).withRightX (o.x - 0.6f * r - 5.0f).withY (o.y - 0.8f * r - 10.0f), juce::Justification::right);
+}
+
 void PolePlane::paintLocus (juce::Graphics& g) const
 {
-    // How the poles travel when only the loop gain changes (K35, Moog), or only zeta (LP, HP).
+    // How the poles travel when only the loop gain changes (K35, ladders, comb), or only zeta (the rest).
     const auto steps = 240;
-    const auto nonlinear = canSelfOscillate (design.model);
+    const auto loop = hasLoopGain (design.model);
+    const auto count = design.model == Model::comb ? 2 : (int) design.poles().size();
     const float dashes[] { 4.0f, 4.0f };
 
-    for (int index = 0; index < design.numPoles(); ++index)
+    for (int index = 0; index < count; ++index)
     {
         juce::Path p;
 
         for (int i = 0; i <= steps; ++i)
         {
             const auto t = (double) i / steps;
-            const auto placement = nonlinear ? placementFromFeedback (design.model, design.wcHz(), maxFeedback (design.model) * t * t)
-                                             : PolePlacement { design.wnHz, maxZeta + t * (linearZetaLimit - maxZeta) };
+            const auto placement = loop ? placementFromFeedback (design.model, design.wcHz(), maxFeedback (design.model) * t * t)
+                                             : PolePlacement { design.wnHz, highestZeta (design.model) + t * (linearZetaLimit - highestZeta (design.model)) };
             const auto pole = toScreen (FilterDesign::make (design.model, placement.wnHz, placement.zeta).poles()[(size_t) index]);
             if (i == 0) p.startNewSubPath (pole); else p.lineTo (pole);
         }
@@ -223,7 +251,7 @@ void PolePlane::paintPoles (juce::Graphics& g, const FilterDesign& d, juce::Colo
 {
     const auto poles = d.poles();
 
-    for (int i = d.numPoles(); --i >= 0;)
+    for (int i = (int) poles.size(); --i >= 0;)
     {
         const auto p = toScreen (poles[(size_t) i]);
         const auto dominant = i < 2;
@@ -285,12 +313,15 @@ void PolePlane::paint (juce::Graphics& g)
     g.reduceClipRegion (clip);
     paintForbiddenRegion (g, area);
     paintGrid (g, area);
+    paintCeiling (g);
     paintLocus (g);
 
-    for (int i = 0; i < design.numZeros(); ++i)   // a double zero is drawn as two rings
+    auto size = 9.0f;
+    for (const auto& zero : design.zeros())
     {
         g.setColour (colour::ink);
-        g.drawEllipse (juce::Rectangle<float> (9.0f + 6.0f * (float) i, 9.0f + 6.0f * (float) i).withCentre (origin()), 1.6f);
+        g.drawEllipse (juce::Rectangle<float> (size, size).withCentre (toScreen (zero)), 1.6f);
+        if (std::abs (zero) < 1.0) size += 6.0f;    // two zeros at the origin become two rings
     }
 
     // What the observer sees in the incoming sound.
@@ -303,10 +334,10 @@ void PolePlane::paint (juce::Graphics& g)
         paintTarget (g);
 
     if (moving)
-        for (int i = 0; i < live.numPoles(); ++i)
+        for (const auto& pole : live.poles())
         {
             g.setColour (colour::second.withAlpha (0.7f));
-            g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (toScreen (live.poles()[(size_t) i])));
+            g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (toScreen (pole)));
         }
 
     paintPoles (g, design, colour::accent, hovering || (dragged >= 0 && ! draggingTarget));
@@ -320,7 +351,12 @@ void PolePlane::paint (juce::Graphics& g)
     const auto corner = getLocalBounds().reduced (10, 8).removeFromBottom (canSelfOscillate (design.model) ? 32 : 16).removeFromRight (170);
     auto rows = corner;
 
-    if (! inputPoles.empty())
+    if (guide)
+    {
+        g.setColour (colour::muted);
+        g.drawText (language ("점선 : 극점이 지나는 길 (근궤적)", "Dashed : path of the poles (root locus)"), getLocalBounds().reduced (10, 8).removeFromBottom (16), juce::Justification::left);
+    }
+    else if (! inputPoles.empty())
     {
         g.setColour (colour::muted);
         g.drawText (language ("작은 점 : 입력 소리의 극점", "Dots : poles of the input"), getLocalBounds().reduced (10, 8).removeFromBottom (16), juce::Justification::left);
@@ -370,6 +406,7 @@ void PolePlane::mouseDrag (const juce::MouseEvent& e)
     const auto onAxis = std::abs (p.y - origin().y) < 7.0f && s.real() < 0.0;
     const auto placement = placementFromPole (s, design.model, (draggingTarget ? target : design).wnHz, onAxis);
     touchingBarrier = -s.real() / std::abs (s) < lowestZeta (design.model) - 1.0e-6;
+    touchingCeiling = std::abs (s) > maxFrequency;
     if (draggingTarget) onDragTarget (placement.wnHz, placement.zeta); else onDrag (placement.wnHz, placement.zeta);
     repaint();
 }
@@ -379,7 +416,7 @@ void PolePlane::mouseUp (const juce::MouseEvent&)
     if (dragged < 0) return;
     const auto wasTarget = draggingTarget;
     dragged = -1;
-    draggingTarget = touchingBarrier = false;
+    draggingTarget = touchingBarrier = touchingCeiling = false;
     if (wasTarget) onDragTargetEnd(); else onDragEnd();
     repaint();
 }

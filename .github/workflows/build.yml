@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -46,7 +48,48 @@ jobs:
           Copy-Item docs/INSTALL_KO.txt package/
 
       - uses: actions/upload-artifact@v4
+        id: unsigned
         with:
           name: CEFilter-Windows
           path: package/
           if-no-files-found: error
+
+      # Runs once the SignPath values are stored in the repository settings, see docs/CODE_SIGNING_KO.md.
+      - name: Sign
+        if: github.event_name != 'pull_request' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        with:
+          name: CEFilter-Windows-signed
+          path: signed/
+          if-no-files-found: error
+
+  attach:
+    if: github.event_name == 'release'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+      - name: Attach the files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          folder=files/CEFilter-Windows
+          if [ -d files/CEFilter-Windows-signed ]; then folder=files/CEFilter-Windows-signed; fi
+          (cd "$folder" && zip -r "$GITHUB_WORKSPACE/CEFilter-Windows.zip" .)
+          gh release upload "$TAG" CEFilter-Windows.zip --clobber --repo "$GITHUB_REPOSITORY"

@@ -2,19 +2,92 @@
 
 #include "FilterDesign.h"
 
-// Residual: a Luenberger observer that predicts the incoming sound.
+// Two ways of looking at the incoming sound.
 //
-//   identification   every hop, the last 30 ms are fitted with an all-pole model 1 / A(z) (LPC)
-//   prediction       y^ = C * x^
-//   correction       x^ <- A * x^ + L * (y - y^),   L places the error poles at gamma * (model poles)
+// LevelObserver splits it into body and attack. It is a Luenberger observer of the loudness:
+//   y        loudness, held between the peaks of one period
+//   x^       predicted loudness,   dx^/dt = L * (y - x^)
+//   r        residual y - x^: a note starts and the prediction has not caught up yet
+// The body is the sound scaled to the predicted loudness, the attack is the rest, and both add up to the input.
 //
-// For this pole placement the whole observer reduces to   r = y - y^ = A(z) / A(z / gamma) * y.
-// What the model can foresee (resonance, sustained tone) lands in y^, what it cannot (attack, noise) in r.
-// The analysis only looks at past samples, so it adds no latency.
+// InputModel fits the last 30 ms with an all-pole model 1 / A(z) (LPC). The Lab draws its poles.
 namespace cef
 {
 
-class Observer
+class LevelObserver
+{
+public:
+    void prepare (double newSampleRate)
+    {
+        sampleRate = newSampleRate;
+        bucketSamples = (int) (0.006 * sampleRate);    // five of them always cover one period of 42 Hz
+        releaseStep = 1.0 - std::exp (-1.0 / (0.007 * sampleRate));
+        gainStep = 1.0 - std::exp (-1.0 / (0.0004 * sampleRate));
+        reset();
+    }
+
+    void reset()
+    {
+        level = predicted = balance = share = 0.0;
+        peaks = {};
+        bucket = 0;
+        filled = 0;
+    }
+
+    // Time the prediction needs to catch up with a note, in seconds. tracking: 0 slow .. 1 fast.
+    static double catchUpTime (double tracking)    { return 0.4 * std::pow (0.0125, std::clamp (tracking, 0.0, 1.0)); }
+
+    // split: -1 only the body, 0 the untouched input, +1 only the attack.
+    template <typename Sample>
+    void process (Sample* const* audio, int numChannels, int numSamples, double split, double tracking)
+    {
+        numChannels = std::min (numChannels, 2);
+        const auto L = 1.0 - std::exp (-1.0 / (catchUpTime (tracking) * sampleRate));
+
+        for (int n = 0; n < numSamples; ++n)
+        {
+            auto now = 0.0;
+            for (int ch = 0; ch < numChannels; ++ch) now = std::max (now, std::abs ((double) audio[ch][n]));
+
+            // Loudest sample of the last 24 to 30 ms, so that the level does not ripple with every period.
+            if (++filled >= bucketSamples)
+            {
+                filled = 0;
+                bucket = (bucket + 1) % peaks.size();
+                peaks[bucket] = 0.0;
+            }
+
+            peaks[bucket] = std::max (peaks[bucket], now);
+            const auto loudest = *std::max_element (peaks.begin(), peaks.end());
+            level = loudest >= level ? loudest : level + releaseStep * (loudest - level);
+
+            // A falling level is no surprise worth keeping: follow it down at once, ready for the next note.
+            predicted = level < predicted ? level : predicted + L * (level - predicted);
+
+            const auto target = level > 1.0e-5 ? (level - predicted) / level : 0.0;
+            share += gainStep * (target - share);
+            balance += 0.002 * (split - balance);
+            if (std::abs (balance) < 1.0e-6 && std::abs (split) < 1.0e-9) balance = 0.0;
+
+            if (std::abs (balance) <= 0.0) continue;
+
+            const auto gain = balance > 0.0 ? 1.0 - balance * (1.0 - share) : 1.0 + balance * share;
+            for (int ch = 0; ch < numChannels; ++ch) audio[ch][n] = (Sample) ((double) audio[ch][n] * gain);
+        }
+    }
+
+    double getLevel() const        { return level; }
+    double getPredicted() const    { return predicted; }
+
+private:
+    double sampleRate = 44100.0, releaseStep = 0.001, gainStep = 0.05;
+    double level = 0.0, predicted = 0.0, balance = 0.0, share = 0.0;
+    std::array<double, 5> peaks {};
+    size_t bucket = 0;
+    int bucketSamples = 256, filled = 0;
+};
+
+class InputModel
 {
 public:
     static constexpr int maxOrder = 32;
@@ -24,7 +97,7 @@ public:
     {
         sampleRate = newSampleRate;
         order = std::clamp ((int) (sampleRate / 1000.0) + 4, 8, maxOrder);
-        segment = std::max (8, (int) (sampleRate * 0.0007));
+        hop = std::max (64, (int) (sampleRate * 0.02));
         window.resize ((size_t) (0.03 * sampleRate));
 
         for (size_t n = 0; n < window.size(); ++n)
@@ -38,121 +111,32 @@ public:
     void reset()
     {
         std::fill (past.begin(), past.end(), 0.0);
-        reflection = target = increment = {};
         model = {};
         model[0] = 1.0;
-        for (auto& channel : channels) channel = {};
         writeIndex = 0;
         counter = 0;
-        segmentsLeft = 0;
-        balance = 0.0;
-        gamma = 0.0;
     }
 
-    // split: -1 only the predicted part, 0 the untouched input, +1 only the residual.
-    // tracking: 1 fastest observer (gamma = 0), 0 slowest.
     template <typename Sample>
-    void process (Sample* const* audio, int numChannels, int numSamples, double split, double tracking)
+    void process (const Sample* const* audio, int numChannels, int numSamples)
     {
-        numChannels = std::min (numChannels, 2);
-        const auto targetGamma = 0.98 * (1.0 - std::clamp (tracking, 0.0, 1.0));
-
         for (int n = 0; n < numSamples; ++n)
         {
-            if (counter == 0)
-            {
-                gamma += 0.1 * (targetGamma - gamma);
-                updateModel();
-            }
-
-            counter = (counter + 1) % segment;
-            balance += 0.002 * (split - balance);
-            if (std::abs (balance) < 1.0e-6 && std::abs (split) < 1.0e-9) balance = 0.0;
-
-            auto sum = 0.0;
-
-            for (int ch = 0; ch < numChannels; ++ch)
-            {
-                auto& c = channels[(size_t) ch];
-                const auto y = (double) audio[ch][n];
-                sum += y;
-
-                auto r = y;
-                for (int k = 1; k <= order; ++k)
-                {
-                    const auto at = (size_t) ((c.index - k) & (historySize - 1));
-                    r += model[(size_t) k] * c.y[at] - error[(size_t) k] * c.r[at];
-                }
-
-                // The model changes over time, so keep a hard bound on what the observer may believe.
-                r = std::clamp (r, -16.0, 16.0);
-                c.y[(size_t) c.index] = y;
-                c.r[(size_t) c.index] = r;
-                c.index = (c.index + 1) & (historySize - 1);
-
-                const auto predicted = y - r;
-                if (balance > 0.0)      audio[ch][n] = (Sample) (r + (1.0 - balance) * predicted);
-                else if (balance < 0.0) audio[ch][n] = (Sample) (predicted + (1.0 + balance) * r);
-            }
-
-            past[writeIndex] = sum / numChannels;
+            past[writeIndex] = numChannels > 1 ? 0.5 * ((double) audio[0][n] + (double) audio[1][n]) : (double) audio[0][n];
             writeIndex = (writeIndex + 1) % past.size();
+
+            if (++counter >= hop)
+            {
+                counter = 0;
+                identify();
+            }
         }
     }
 
     int getOrder() const                     { return order; }
     const Coefficients& getModel() const     { return model; }
 
-    // A(z) from reflection coefficients. |k| < 1 for all of them means every pole is inside the unit circle.
-    static Coefficients fromReflection (const Coefficients& k, int order)
-    {
-        Coefficients a {};
-        a[0] = 1.0;
-
-        for (int i = 1; i <= order; ++i)
-        {
-            auto next = a;
-            for (int j = 1; j < i; ++j) next[(size_t) j] = a[(size_t) j] + k[(size_t) i] * a[(size_t) (i - j)];
-            next[(size_t) i] = k[(size_t) i];
-            a = next;
-        }
-
-        return a;
-    }
-
 private:
-    static constexpr int historySize = 64;
-    static constexpr int segmentsPerHop = 8;
-
-    struct Channel
-    {
-        std::array<double, historySize> y {}, r {};
-        int index = 0;
-    };
-
-    // Moves a little toward the latest identification. Interpolating reflection coefficients instead of
-    // the polynomial keeps every model in between stable.
-    void updateModel()
-    {
-        if (segmentsLeft == 0)
-        {
-            identify();
-            for (size_t k = 1; k <= maxOrder; ++k) increment[k] = (target[k] - reflection[k]) / segmentsPerHop;
-            segmentsLeft = segmentsPerHop;
-        }
-
-        --segmentsLeft;
-        for (size_t k = 1; k <= maxOrder; ++k) reflection[k] += increment[k];
-        model = fromReflection (reflection, order);
-
-        auto power = 1.0;
-        for (size_t k = 1; k <= maxOrder; ++k)
-        {
-            power *= gamma;
-            error[k] = model[k] * power;
-        }
-    }
-
     void identify()
     {
         const auto length = past.size();
@@ -164,8 +148,9 @@ private:
             for (size_t n = (size_t) lag; n < length; ++n)
                 correlation[(size_t) lag] += frame[n] * frame[n - (size_t) lag];
 
-        target = {};
-        if (correlation[0] < 1.0e-9)    // silence: predict nothing
+        model = {};
+        model[0] = 1.0;
+        if (correlation[0] < 1.0e-9)    // silence
             return;
 
         correlation[0] *= 1.0 + 1.0e-6;
@@ -180,26 +165,25 @@ private:
             auto sum = correlation[(size_t) i];
             for (int j = 1; j < i; ++j) sum += a[(size_t) j] * correlation[(size_t) (i - j)];
             const auto k = std::clamp (-sum / errorPower, -0.9999, 0.9999);
-            target[(size_t) i] = k;
-
             auto next = a;
             for (int j = 1; j < i; ++j) next[(size_t) j] = a[(size_t) j] + k * a[(size_t) (i - j)];
             next[(size_t) i] = k;
             a = next;
             errorPower *= 1.0 - k * k;
         }
+
+        model = a;
     }
 
-    double sampleRate = 44100.0, gamma = 0.0, balance = 0.0;
-    int order = maxOrder, segment = 32, counter = 0, segmentsLeft = 0;
+    double sampleRate = 44100.0;
+    int order = maxOrder, hop = 960, counter = 0;
     std::vector<double> window, past, frame;
     size_t writeIndex = 0;
-    Coefficients reflection {}, target {}, increment {}, model {}, error {};
-    std::array<Channel, 2> channels {};
+    Coefficients model {};
 };
 
 // Roots of A(z) as s-plane poles in Hz, s = fs * ln(z) / (2*pi). Durand-Kerner; for display only.
-inline std::vector<Complex> modelPoles (const Observer::Coefficients& a, int order, double sampleRate)
+inline std::vector<Complex> modelPoles (const InputModel::Coefficients& a, int order, double sampleRate)
 {
     std::vector<Complex> z ((size_t) order);
     for (size_t i = 0; i < z.size(); ++i)

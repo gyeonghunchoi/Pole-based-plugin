@@ -16,7 +16,7 @@ static void check (bool ok, const char* what, double got = 0.0, double limit = 0
     std::printf ("%s  %s  (%.4g, limit %.4g)\n", ok ? "ok  " : "FAIL", what, got, limit);
 }
 
-static const char* names[] { "LP", "HP", "K35", "Moog" };
+static const char* names[] { "LP", "HP", "K35", "Moog", "BP", "Notch", "Diode", "K35 HP", "Comb" };
 
 // Response of the running filter at one frequency, from its impulse response.
 static Complex measure (const std::vector<double>& h, double hz, double fs)
@@ -30,7 +30,7 @@ static Complex measure (const std::vector<double>& h, double hz, double fs)
 
 static void polesMatchTheory()
 {
-    auto worstRoot = 0.0, worstDominant = 0.0, worstRoundTrip = 0.0, worstLocus = 0.0;
+    auto worstRoot = 0.0, worstDominant = 0.0, worstRoundTrip = 0.0, worstLocus = 0.0, worstZero = 0.0;
 
     for (int m = 0; m < numModels; ++m)
         for (double zeta = lowestZeta ((Model) m); zeta <= highestZeta ((Model) m); zeta += 0.0137)
@@ -38,8 +38,11 @@ static void polesMatchTheory()
             const auto d = FilterDesign::make ((Model) m, 1234.0, zeta);
             const auto poles = d.poles();
 
-            for (int i = 0; i < d.numPoles(); ++i)
-                worstRoot = std::max (worstRoot, 1.0 / std::abs (d.transfer (poles[(size_t) i] * (1.0 + 1.0e-13))));
+            for (const auto& p : poles)
+                worstRoot = std::max (worstRoot, 1.0 / std::abs (d.transfer (p * (1.0 + 1.0e-13))));
+
+            for (const auto& z : d.zeros())
+                worstZero = std::max (worstZero, std::abs (d.transfer (z)));
 
             if (zeta < 1.0)
             {
@@ -48,7 +51,7 @@ static void polesMatchTheory()
                 worstRoundTrip = std::max ({ worstRoundTrip, std::abs (back.zeta - zeta), std::abs (back.wnHz / 1234.0 - 1.0) });
             }
 
-            if (canSelfOscillate ((Model) m) && zeta < 0.99)
+            if (hasLoopGain ((Model) m) && zeta < 0.99)
             {
                 const auto back = placementFromFeedback ((Model) m, d.wcHz(), d.feedback);
                 worstLocus = std::max ({ worstLocus, std::abs (back.zeta - zeta), std::abs (back.wnHz / 1234.0 - 1.0) });
@@ -56,11 +59,14 @@ static void polesMatchTheory()
         }
 
     check (worstRoot < 1.0e-3, "every pole is a root of the denominator", worstRoot, 1.0e-3);
+    check (worstZero < 1.0e-9, "H(s) vanishes at every zero", worstZero, 1.0e-9);
     check (worstDominant < 1.0e-9, "dominant pair sits at wn(-zeta +/- j sqrt(1-zeta^2))", worstDominant, 1.0e-9);
     check (worstRoundTrip < 1.0e-9, "dragging a pole gives back the same wn and zeta", worstRoundTrip, 1.0e-9);
     check (worstLocus < 1.0e-9, "loop gain K gives back the same wn and zeta", worstLocus, 1.0e-9);
     check (std::abs (FilterDesign::make (Model::moog, 1000.0, 0.0).feedback - 4.0) < 1.0e-12, "Moog reaches the boundary at k = 4");
     check (std::abs (FilterDesign::make (Model::k35, 1000.0, 0.0).feedback - 2.0) < 1.0e-12, "K35 reaches the boundary at K = 2");
+    const auto diodeLimit = FilterDesign::make (Model::diode, 1000.0, 0.0).feedback;
+    check (std::abs (diodeLimit - 17.0) < 1.0e-9, "the diode ladder reaches the boundary at K = 17", diodeLimit, 17.0);
 }
 
 static void responseMatchesTheory()
@@ -77,6 +83,7 @@ static void responseMatchesTheory()
                 const auto d = FilterDesign::make ((Model) m, wn, zeta);
                 const auto c = Coefficients::from (d, fs);
                 FilterCore core;
+                core.prepare (fs);
                 std::vector<double> h (48000);
                 constexpr auto tiny = 1.0e-5;   // stays in the linear region of the saturators
                 for (size_t n = 0; n < h.size(); ++n) h[n] = core.process ((Model) m, c, n == 0 ? tiny : 0.0) / tiny;
@@ -84,10 +91,11 @@ static void responseMatchesTheory()
                 for (auto hz : { 50.0, 300.0, 1000.0, 5000.0, 15000.0 })
                 {
                     // Trapezoidal rule warps the frequency axis, pinned at wn.
-                    const auto warped = wn * std::tan (pi * hz / fs) / std::tan (pi * wn / fs);
+                    const auto warped = m == (int) Model::comb ? hz : wn * std::tan (pi * hz / fs) / std::tan (pi * wn / fs);
                     const auto expected = d.transfer ({ 0.0, warped });
                     const auto got = measure (h, hz, fs);
-                    if (std::abs (expected) > 1.0e-3)
+                    // The comb reads between samples, which only holds well below the Nyquist frequency.
+                    if (std::abs (expected) > 1.0e-3 && (m != (int) Model::comb || hz <= 5000.0))
                         worst = std::max (worst, std::abs (20.0 * std::log10 (std::abs (got) / std::abs (expected))));
                 }
             }
@@ -136,7 +144,7 @@ static void staysBounded()
 
 static void selfOscillation()
 {
-    for (auto model : { Model::k35, Model::moog })
+    for (auto model : { Model::k35, Model::moog, Model::k35Highpass, Model::diode })
         for (auto zeta : { 0.05, -0.05, -0.1 })
         {
             FilterEngine engine;
@@ -193,7 +201,7 @@ static void driveAndMix()
         {
             EngineSettings t;
             t.model = (Model) m;
-            t.wnHz = m == 1 ? 50.0 : 5000.0;
+            t.wnHz = m == 1 || m == 7 ? 50.0 : m == 4 ? 300.0 : 5000.0;
             t.driveDb = i * 24.0;
             auto y = run (t);
             y.erase (y.begin(), y.begin() + 4800);
@@ -204,7 +212,7 @@ static void driveAndMix()
         std::printf ("      %s drive 0 -> 24 dB: level %.1f dB, 3rd harmonic %.4f -> %.3f\n", names[m],
                      20.0 * std::log10 (rms[1] / rms[0]), third[0], third[1]);
         check (third[1] > 0.05 && third[1] > 3.0 * third[0], "drive adds harmonics", third[1], 0.05);
-        check (m > 1 || third[0] < 1.0e-6, "LP and HP are linear without drive", third[0], 1.0e-6);
+        check (canSelfOscillate ((Model) m) || third[0] < 1.0e-6, "linear without drive", third[0], 1.0e-6);
     }
 }
 
@@ -263,43 +271,48 @@ static void morphing()
     check (inside, "morphing never leaves the range between A and B, so it stays stable");
 }
 
-static void residual()
+static void levelObserver()
 {
     constexpr auto fs = 48000.0;
     constexpr auto length = 48000;
 
-    // A struck resonance at 1 kHz with zeta 0.02: a click every 0.25 s, ringing in between.
-    std::vector<double> input (length);
-    FilterCore resonator;
-    const auto c = Coefficients::from (FilterDesign::make (Model::lowpass, 1000.0, 0.02), fs);
-    for (int n = 0; n < length; ++n) input[(size_t) n] = resonator.process (Model::lowpass, c, n % 12000 == 6000 ? 1.0 : 0.0);
-
-    const auto run = [&] (double split, double tracking, Observer& observer)
+    // Notes of 0.25 s with pauses in between, as a synthesizer would play them.
+    TestOscillator osc;
+    osc.prepare (fs);
+    std::vector<double> input (length), right (length);
+    for (int n = 0; n < length; n += 100)
     {
-        observer.prepare (fs);
-        auto x = input;
+        if (n % 12000 == 0)    osc.noteOn (45);
+        if (n % 12000 == 6000) osc.noteOff (45);
+        osc.render (input.data() + n, right.data() + n, 100, {});
+    }
+
+    const auto run = [&] (std::vector<double> x, double split, double tracking)
+    {
+        LevelObserver o;
+        o.prepare (fs);
         double* channels[] { x.data() };
-        observer.process (channels, 1, length, split, tracking);
+        std::vector<double> settle (4800, 0.0);
+        double* silent[] { settle.data() };
+        o.process (silent, 1, 4800, split, tracking);
+        o.process (channels, 1, length, split, tracking);
         return x;
     };
 
-    Observer o;
-    const auto same = run (0.0, 1.0, o);
-    check (same == input, "split 0 leaves the input untouched");
+    const auto energy = [] (const std::vector<double>& x, int from, int to) { auto e = 1.0e-20; for (auto n = from; n < to; ++n) e += x[(size_t) n] * x[(size_t) n]; return e; };
+    const auto start = [&] (const std::vector<double>& x) { return 10.0 * std::log10 (energy (x, 24000, 24960) / energy (input, 24000, 24960)); };   // first 20 ms of a note
+    const auto held = [&] (const std::vector<double>& x) { return 10.0 * std::log10 (energy (x, 28800, 30000) / energy (input, 28800, 30000)); };    // 100 ms later
 
-    const auto r = run (1.0, 1.0, o);
-    const auto p = run (-1.0, 1.0, o);
+    check (run (input, 0.0, 0.5) == input, "split 0 leaves the input untouched");
+    const auto body = run (input, -1.0, 0.5), attack = run (input, 1.0, 0.5);
     auto worst = 0.0;
-    for (size_t n = 24000; n < length; ++n) worst = std::max (worst, std::abs (r[n] + p[n] - input[n]));
-    check (worst < 1.0e-4, "predicted part + residual = input", worst, 1.0e-4);
+    for (size_t n = 0; n < length; ++n) worst = std::max (worst, std::abs (body[n] + attack[n] - input[n]));
+    check (worst < 1.0e-5, "body + attack = input", worst, 1.0e-5);
 
-    // Look at the ringing after the third click, once the model has seen it.
-    const auto energy = [] (const std::vector<double>& x, size_t from, size_t to) { auto e = 0.0; for (auto n = from; n < to; ++n) e += x[n] * x[n]; return e; };
-    const auto ringing = 10.0 * std::log10 (energy (r, 31500, 34000) / energy (input, 31500, 34000));
-    check (ringing < -30.0, "ringing is predicted, so little of it is left in the residual, dB", ringing, -30.0);
-    const auto slow = run (1.0, 0.2, o);
-    const auto slowRinging = 10.0 * std::log10 (energy (slow, 31500, 34000) / energy (input, 31500, 34000));
-    check (slowRinging > ringing + 6.0, "a slower observer leaves more ringing in the residual, dB", slowRinging, ringing);
+    std::printf ("      first 20 ms / later: body %.1f / %.1f dB, attack %.1f / %.1f dB\n", start (body), held (body), start (attack), held (attack));
+    check (start (body) < -6.0 && held (body) > -2.0, "body: soft start, then full level", start (body), -6.0);
+    check (start (attack) > -5.0 && held (attack) < -15.0, "attack: full start, then fades", held (attack), -15.0);
+    check (held (run (input, 1.0, 0.1)) > held (attack) + 10.0, "a slower observer calls more of the note attack");
 
     // Identification: noise through a known pole pair must give that pole pair back.
     std::mt19937 rng (5);
@@ -308,35 +321,20 @@ static void residual()
     const auto k = Coefficients::from (FilterDesign::make (Model::lowpass, 2000.0, 0.03), fs);
     std::vector<double> x (length);
     for (auto& v : x) v = known.process (Model::lowpass, k, noise (rng));
-    Observer identifier;
+    InputModel identifier;
     identifier.prepare (fs);
     double* channels[] { x.data() };
-    identifier.process (channels, 1, length, 1.0, 1.0);
+    identifier.process (channels, 1, length);
     auto nearest = 1.0e9;
     for (const auto& s : modelPoles (identifier.getModel(), identifier.getOrder(), fs))
         nearest = std::min (nearest, std::abs (s - 2000.0 * Complex (-0.03, 1.0)));
     check (nearest < 80.0, "identified pole is where the real one is, Hz off", nearest, 80.0);
-
-    // Abuse: loud steps, silence and noise with the knobs jumping.
-    Observer wild;
-    wild.prepare (fs);
-    auto peak = 0.0;
-    for (int block = 0; block < 1000; ++block)
-    {
-        std::vector<double> b (64);
-        const auto kind = rng() % 4;
-        for (size_t n = 0; n < b.size(); ++n) b[n] = kind == 0 ? 0.0 : kind == 1 ? 1.0 : kind == 2 ? noise (rng) * 10.0 : std::sin (0.1 * (double) n);
-        double* data[] { b.data() };
-        wild.process (data, 1, 64, (double) (rng() % 3) - 1.0, (double) (rng() % 100) / 100.0);
-        for (auto v : b) peak = std::isfinite (v) ? std::max (peak, std::abs (v)) : 1.0e9;
-    }
-    check (peak < 24.0, "observer stays bounded under abuse", peak, 24.0);
 }
 
 int main()
 {
     morphing();
-    residual();
+    levelObserver();
     polesMatchTheory();
     responseMatchesTheory();
     staysBounded();

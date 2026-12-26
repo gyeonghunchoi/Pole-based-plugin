@@ -67,8 +67,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (bool 
     addFloat (id::morphWn, "Morph B Frequency", logRange (minFrequency, maxFrequency), 4000.0f,
               Attributes().withStringFromValueFunction (formatHz).withValueFromStringFunction (parseHz));
     addFloat (id::morphZeta, "Morph B Damping", centredRange (minZeta, maxZeta, 0.5), 0.3f, withUnit (3, ""));
-    addFloat (id::split, "Residual Split", { -100.0f, 100.0f }, 0.0f, withUnit (0, " %"));
-    addFloat (id::tracking, "Observer Tracking", { 0.0f, 100.0f }, 100.0f, withUnit (0, " %"));
+    addFloat (id::split, "Body / Attack", { -100.0f, 100.0f }, 0.0f, withUnit (0, " %"));
+    addFloat (id::tracking, "Observer Tracking", { 0.0f, 100.0f }, 50.0f, withUnit (0, " %"));
 
     if (standalone)
     {
@@ -131,7 +131,7 @@ void FilterSettings::limit()
     morphWnHz    = juce::jlimit (minFrequency, maxFrequency, finite (morphWnHz, 4000.0));
     morphZeta    = juce::jlimit (lowestZeta ((Model) model), highestZeta ((Model) model), finite (morphZeta, 0.3));
     splitPercent = juce::jlimit (-100.0, 100.0, finite (splitPercent, 0.0));
-    trackingPercent = juce::jlimit (0.0, 100.0, finite (trackingPercent, 100.0));
+    trackingPercent = juce::jlimit (0.0, 100.0, finite (trackingPercent, 50.0));
 }
 
 PolePlacement FilterSettings::morphed() const

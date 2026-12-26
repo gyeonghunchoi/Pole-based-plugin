@@ -61,6 +61,7 @@ class Segments final : public juce::Component, public juce::SettableTooltipClien
 {
 public:
     std::function<void (int)> onSelect;
+    std::function<void (int)> onReselect;    // a click on what is already chosen
 
     void setItems (const juce::StringArray& newItems)    { items = newItems; repaint(); }
 
@@ -94,7 +95,8 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         const auto index = juce::jlimit (0, items.size() - 1, (int) ((float) e.x / (float) getWidth() * (float) items.size()));
-        if (index != selected && onSelect != nullptr) onSelect (index);
+        const auto& action = index != selected ? onSelect : onReselect;
+        if (action != nullptr) action (index);
     }
 
 private:

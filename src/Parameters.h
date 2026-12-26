@@ -30,7 +30,7 @@ inline constexpr Division divisions[] {
     { "1/2", 0, 2.0 }, { "1/4", 0, 1.0 }, { "1/8", 0, 0.5 }, { "1/8T", 0, 1.0 / 3.0 }, { "1/16", 0, 0.25 }
 };
 
-inline const juce::StringArray modelNames { "LP", "HP", "K35", "Moog" };
+inline const juce::StringArray modelNames { "LP", "HP", "K35", "Moog", "BP", "Notch", "Diode", "K35 HP", "Comb" };
 inline const juce::StringArray lfoShapeNames { "Sine", "Triangle", "Saw", "Square" };
 
 juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (bool standalone);
@@ -47,7 +47,7 @@ struct FilterSettings
     int lfoShape = 0;
     double mixPercent = 100.0, outputDb = 0.0;
     double morphPercent = 0.0, morphWnHz = 4000.0, morphZeta = 0.3;    // how far toward point B, and point B
-    double splitPercent = 0.0, trackingPercent = 100.0;                // residual balance and observer speed
+    double splitPercent = 0.0, trackingPercent = 50.0;                // body/attack balance and observer speed
 
     // wn and zeta after morphing, limited to what the model can do.
     PolePlacement morphed() const;

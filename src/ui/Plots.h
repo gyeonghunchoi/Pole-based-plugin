@@ -15,6 +15,9 @@ public:
 
     void setDesign (const FilterDesign& design, const FilterDesign& live, bool moving);
 
+    // Dashed curve of a plain lowpass with the same wn and zeta, to compare with.
+    void setReferenceVisible (bool visible)    { reference = visible; }
+
     std::function<void (double wnHz, double zeta)> onDrag;
     std::function<void()> onDragStart, onDragEnd;
 
@@ -35,7 +38,7 @@ private:
     const Language& language;
     const Kind kind;
     FilterDesign design, live;
-    bool moving = false, dragging = false;
+    bool moving = false, dragging = false, reference = false;
     double startWn = 1000.0, startZeta = 0.7;
 };
 
